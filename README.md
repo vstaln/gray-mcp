@@ -81,7 +81,7 @@ Code's `mcp.json`:
 - `env_file` (stdio only): path to a `KEY=VAL` dotenv-style file merged
   into the spawned process environment — secrets live in the file, not in
   this JSON. `env` keys win on conflicts; `~` expands to `$HOME`.
-- `timeout`: seconds per call, default 120, clamped to 1–300.
+- `timeout`: seconds per call, default 3600, clamped to 1–3600.
 - `disabled`: keep the entry, never connect.
 - `${VAR}` expands from the environment in `command`, `args`, `env`
   values, `env_file`, `url` and `headers` values. An unset variable invalidates that

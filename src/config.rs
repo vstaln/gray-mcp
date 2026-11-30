@@ -15,9 +15,9 @@ use std::time::Duration;
 use serde_json::Value;
 
 /// Default `timeout` (seconds) when the entry has none.
-pub const DEFAULT_TIMEOUT_SECS: u64 = 120;
+pub const DEFAULT_TIMEOUT_SECS: u64 = 3600;
 /// `timeout` is clamped to this range (seconds).
-pub const TIMEOUT_RANGE: std::ops::RangeInclusive<u64> = 1..=300;
+pub const TIMEOUT_RANGE: std::ops::RangeInclusive<u64> = 1..=3600;
 
 /// Where an entry came from. `Project` carries the canonical directory of
 /// the `.mcp.json` so consent can be keyed on it.
