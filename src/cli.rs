@@ -72,6 +72,10 @@ pub enum Cmd {
     },
     /// Serve gray itself as an MCP server on stdio.
     Serve,
+    Bots {
+        #[command(subcommand)]
+        cmd: crate::bots::cli::BotsCmd,
+    },
 }
 
 pub async fn run(args: Vec<String>) -> anyhow::Result<()> {
@@ -129,6 +133,7 @@ pub async fn run(args: Vec<String>) -> anyhow::Result<()> {
             println!("{}", crate::doctor::report(&cwd, deep, name.as_deref()).await)
         }
         Cmd::Serve => crate::server::serve_stdio().await?,
+        Cmd::Bots { cmd } => crate::bots::cli::run(cmd).await?,
     }
     Ok(())
 }

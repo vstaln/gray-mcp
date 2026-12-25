@@ -123,11 +123,22 @@ pub async fn handle(req: &Value, hub: &Arc<Hub>, io: &Io, cwd: &Path) -> Option<
             }
         }
         "command/run" => {
+            let cmd_name = params
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim_start_matches('/');
             let argv: Vec<String> = params
                 .get("argv")
                 .and_then(Value::as_array)
                 .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
                 .unwrap_or_default();
+            if cmd_name == "bots" {
+                return Some(json!({"text": crate::bots::cli::run_slash(&argv).await}));
+            }
+            if argv.first().map(String::as_str) == Some("bots") {
+                return Some(json!({"text": crate::bots::cli::run_slash(&argv[1..]).await}));
+            }
             let cwd = params
                 .get("session")
                 .and_then(|s| s.get("cwd"))

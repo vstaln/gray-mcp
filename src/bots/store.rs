@@ -1,0 +1,615 @@
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, anyhow, ensure};
+use base64::Engine;
+use base64::engine::general_purpose::{STANDARD as B64_STD, URL_SAFE_NO_PAD as B64_URL};
+use hmac::{Hmac, Mac};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+
+pub const DEFAULT_PORT: u16 = 7865;
+pub const MAX_QUEUE_ITEMS: usize = 200;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BotKind {
+    Dots,
+    Duet,
+    Grok,
+    Other,
+}
+
+impl BotKind {
+    pub fn from_name(name: &str) -> Self {
+        match name.to_ascii_lowercase().as_str() {
+            "dots" | "openai-dots" | "chatgpt-dots" | "chatgpt" => Self::Dots,
+            "duet" | "claude-duet" | "claude" => Self::Duet,
+            "grok" | "grok-bot" | "grokbot" => Self::Grok,
+            _ => Self::Other,
+        }
+    }
+
+    pub fn parse_opt(s: &str) -> anyhow::Result<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "dots" => Ok(Self::Dots),
+            "duet" => Ok(Self::Duet),
+            "grok" => Ok(Self::Grok),
+            "other" => Ok(Self::Other),
+            other => Err(anyhow!("unknown bot kind '{other}'; expected dots, duet, grok, or other")),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Dots => "OpenAI Dots",
+            Self::Duet => "Claude Duet",
+            Self::Grok => "Grok Bot",
+            Self::Other => "Custom MCP Bot",
+        }
+    }
+
+    pub fn display_name(self, name: &str) -> String {
+        match (self, name) {
+            (Self::Dots, "dots") => "OpenAI Dots".into(),
+            (Self::Duet, "duet") => "Claude Duet".into(),
+            (Self::Grok, "grok") => "Grok Bot".into(),
+            (Self::Other, _) => name.to_string(),
+            (kind, _) => format!("{} ({name})", kind.label()),
+        }
+    }
+
+    pub fn push_summary(self) -> &'static str {
+        match self {
+            Self::Dots => "MCP Events webhook push supported",
+            Self::Duet => "poll only (no documented push from Anthropic)",
+            Self::Grok => "optional Grok Bot routine webhook push",
+            Self::Other => "MCP Events webhook push or polling",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OAuthTokenRecord {
+    pub id: String,
+    pub client_id: String,
+    pub access_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_hash: Option<String>,
+    pub scope: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource: Option<String>,
+    pub expires_at: u64,
+    pub created_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BotRecord {
+    pub name: String,
+    pub kind: BotKind,
+    pub display_name: String,
+    pub session_id: String,
+    pub token_hash: String,
+    pub pairing_hash: String,
+    pub oauth_client_id: String,
+    pub oauth_client_secret_hash: String,
+    #[serde(default)]
+    pub oauth_tokens: Vec<OAuthTokenRecord>,
+    #[serde(default)]
+    pub auto_approve: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook_token: Option<String>,
+    pub created_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_at: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BotsConfig {
+    #[serde(default = "default_port")]
+    pub port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_url: Option<String>,
+    #[serde(default)]
+    pub allowed_hosts: Vec<String>,
+    #[serde(default)]
+    pub bots: BTreeMap<String, BotRecord>,
+}
+
+fn default_port() -> u16 {
+    DEFAULT_PORT
+}
+
+impl Default for BotsConfig {
+    fn default() -> Self {
+        Self { port: DEFAULT_PORT, public_url: None, allowed_hosts: Vec::new(), bots: BTreeMap::new() }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestStatus {
+    Pending,
+    Running,
+    Done,
+    Denied,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BotRequest {
+    pub id: String,
+    pub bot: String,
+    pub text: String,
+    pub status: RequestStatus,
+    pub created_at: u64,
+    pub updated_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct QueueState {
+    #[serde(default)]
+    pub requests: Vec<BotRequest>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EventSubscription {
+    pub id: String,
+    pub bot: String,
+    pub event: String,
+    pub arguments: Value,
+    pub callback_url: String,
+    pub secret: String,
+    pub expires_at: u64,
+    pub created_at: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SubscriptionsState {
+    #[serde(default)]
+    pub items: BTreeMap<String, EventSubscription>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OAuthClient {
+    pub client_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_secret_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_name: Option<String>,
+    #[serde(default)]
+    pub redirect_uris: Vec<String>,
+    #[serde(default = "default_auth_method")]
+    pub token_endpoint_auth_method: String,
+    pub created_at: u64,
+}
+
+fn default_auth_method() -> String {
+    "none".into()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingAuth {
+    pub id: String,
+    pub client_id: String,
+    pub redirect_uri: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    pub scope: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource: Option<String>,
+    pub code_challenge: String,
+    pub code_challenge_method: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_bot: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_hash: Option<String>,
+    #[serde(default)]
+    pub denied: bool,
+    #[serde(default)]
+    pub used: bool,
+    pub created_at: u64,
+    pub expires_at: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct OAuthState {
+    #[serde(default)]
+    pub clients: BTreeMap<String, OAuthClient>,
+    #[serde(default)]
+    pub pending: BTreeMap<String, PendingAuth>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthKind {
+    StaticToken,
+    OAuthToken,
+}
+
+pub fn now_secs() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+
+pub fn now_millis() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
+}
+
+pub fn random_bytes<const N: usize>() -> anyhow::Result<[u8; N]> {
+    let mut buf = [0u8; N];
+    getrandom::getrandom(&mut buf).map_err(|e| anyhow!("random generation failed: {e}"))?;
+    Ok(buf)
+}
+
+pub fn random_token(prefix: &str, bytes: usize) -> anyhow::Result<String> {
+    let mut buf = vec![0u8; bytes];
+    getrandom::getrandom(&mut buf).map_err(|e| anyhow!("random generation failed: {e}"))?;
+    Ok(format!("{prefix}{}", B64_URL.encode(&buf)))
+}
+
+pub fn random_hex(bytes: usize) -> anyhow::Result<String> {
+    let mut buf = vec![0u8; bytes];
+    getrandom::getrandom(&mut buf).map_err(|e| anyhow!("random generation failed: {e}"))?;
+    Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+pub fn sha256_bytes(input: &[u8]) -> [u8; 32] {
+    Sha256::digest(input).into()
+}
+
+pub fn sha256_hex(input: &str) -> String {
+    sha256_bytes(input.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub fn sha256_b64url(input: &str) -> String {
+    B64_URL.encode(sha256_bytes(input.as_bytes()))
+}
+
+pub fn ct_eq_str(a: &str, b: &str) -> bool {
+    let da = sha256_bytes(a.as_bytes());
+    let db = sha256_bytes(b.as_bytes());
+    bool::from(da.ct_eq(&db))
+}
+
+pub fn hmac_sha256_b64(key: &[u8], payload: &[u8]) -> anyhow::Result<String> {
+    type HmacSha256 = Hmac<Sha256>;
+    let mut mac = HmacSha256::new_from_slice(key).map_err(|e| anyhow!("invalid hmac key: {e}"))?;
+    mac.update(payload);
+    Ok(B64_STD.encode(mac.finalize().into_bytes()))
+}
+
+pub fn decode_whsec(secret: &str) -> anyhow::Result<Vec<u8>> {
+    let body = secret.strip_prefix("whsec_").ok_or_else(|| anyhow!("signing secret must start with whsec_"))?;
+    let decoded = B64_STD
+        .decode(body)
+        .or_else(|_| B64_URL.decode(body))
+        .map_err(|e| anyhow!("invalid base64 signing secret: {e}"))?;
+    ensure!(
+        (24..=64).contains(&decoded.len()),
+        "signing secret must decode to 24..=64 bytes, got {}",
+        decoded.len()
+    );
+    Ok(decoded)
+}
+
+pub fn validate_bot_name(raw: &str) -> anyhow::Result<String> {
+    let name = raw.trim().to_ascii_lowercase();
+    ensure!(!name.is_empty() && name.len() <= 32, "bot name must be 1..=32 characters");
+    ensure!(
+        name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_'),
+        "bot name must use lowercase letters, digits, '-' or '_'"
+    );
+    ensure!(name.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric()), "bot name must start with a letter or digit");
+    Ok(name)
+}
+
+pub fn bots_dir(home: &Path) -> PathBuf {
+    home.join("bots")
+}
+
+pub fn ensure_private_dir(dir: &Path) -> anyhow::Result<()> {
+    std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("chmod 700 {}", dir.display()))?;
+    }
+    Ok(())
+}
+
+pub fn write_private(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    if let Some(parent) = path.parent() {
+        ensure_private_dir(parent)?;
+    }
+    let suffix = random_hex(4).unwrap_or_else(|_| "tmp".into());
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("state");
+    let tmp = path.with_file_name(format!(".{file_name}.{}.{suffix}.tmp", std::process::id()));
+    {
+        let mut f = std::fs::File::create(&tmp).with_context(|| format!("create {}", tmp.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .with_context(|| format!("chmod 600 {}", tmp.display()))?;
+        }
+        f.write_all(bytes).with_context(|| format!("write {}", tmp.display()))?;
+        f.sync_all().ok();
+    }
+    std::fs::rename(&tmp, path).with_context(|| format!("rename {} -> {}", tmp.display(), path.display()))?;
+    Ok(())
+}
+
+fn load_json<T: Default + for<'de> Deserialize<'de>>(path: &Path) -> anyhow::Result<T> {
+    match std::fs::read_to_string(path) {
+        Ok(raw) => serde_json::from_str(&raw).with_context(|| format!("parse {}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
+        Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
+    }
+}
+
+fn save_json<T: Serialize>(path: &Path, val: &T) -> anyhow::Result<()> {
+    let bytes = serde_json::to_vec_pretty(val)?;
+    write_private(path, &bytes)
+}
+
+pub fn load_config(home: &Path) -> anyhow::Result<BotsConfig> {
+    load_json(&bots_dir(home).join("bots.json"))
+}
+
+pub fn save_config(home: &Path, cfg: &BotsConfig) -> anyhow::Result<()> {
+    save_json(&bots_dir(home).join("bots.json"), cfg)
+}
+
+pub fn load_queue(home: &Path) -> anyhow::Result<QueueState> {
+    load_json(&bots_dir(home).join("queue.json"))
+}
+
+pub fn save_queue(home: &Path, state: &QueueState) -> anyhow::Result<()> {
+    let mut trimmed = state.clone();
+    if trimmed.requests.len() > MAX_QUEUE_ITEMS {
+        let drop_n = trimmed.requests.len() - MAX_QUEUE_ITEMS;
+        trimmed.requests.drain(0..drop_n);
+    }
+    save_json(&bots_dir(home).join("queue.json"), &trimmed)
+}
+
+pub fn load_subscriptions(home: &Path) -> anyhow::Result<SubscriptionsState> {
+    load_json(&bots_dir(home).join("subscriptions.json"))
+}
+
+pub fn save_subscriptions(home: &Path, state: &SubscriptionsState) -> anyhow::Result<()> {
+    save_json(&bots_dir(home).join("subscriptions.json"), state)
+}
+
+pub fn load_oauth(home: &Path) -> anyhow::Result<OAuthState> {
+    load_json(&bots_dir(home).join("oauth.json"))
+}
+
+pub fn save_oauth(home: &Path, state: &OAuthState) -> anyhow::Result<()> {
+    save_json(&bots_dir(home).join("oauth.json"), state)
+}
+
+pub struct CreatedBot {
+    pub record: BotRecord,
+    pub raw_token: String,
+    pub raw_pairing_code: String,
+    pub raw_client_secret: String,
+}
+
+pub fn add_bot(
+    home: &Path,
+    raw_name: &str,
+    kind_override: Option<BotKind>,
+    auto_approve: bool,
+) -> anyhow::Result<CreatedBot> {
+    let name = validate_bot_name(raw_name)?;
+    let mut cfg = load_config(home)?;
+    ensure!(!cfg.bots.contains_key(&name), "bot '{name}' already exists; remove or rotate it first");
+    let kind = kind_override.unwrap_or_else(|| BotKind::from_name(&name));
+    let display_name = kind.display_name(&name);
+    let session_id = format!("bot-{name}-{}", random_hex(4)?);
+    let raw_token = random_token("gbot_", 32)?;
+    let raw_pairing_code = random_token("pair_", 12)?;
+    let oauth_client_id = format!("gray-bot-{name}-{}", random_hex(6)?);
+    let raw_client_secret = random_token("gbcs_", 24)?;
+    let record = BotRecord {
+        name: name.clone(),
+        kind,
+        display_name: display_name.clone(),
+        session_id: session_id.clone(),
+        token_hash: sha256_hex(&raw_token),
+        pairing_hash: sha256_hex(&raw_pairing_code),
+        oauth_client_id,
+        oauth_client_secret_hash: sha256_hex(&raw_client_secret),
+        oauth_tokens: Vec::new(),
+        auto_approve,
+        webhook_url: None,
+        webhook_token: None,
+        created_at: now_secs(),
+        last_seen_at: None,
+    };
+    ensure_bot_session(home, &session_id, &display_name)?;
+    cfg.bots.insert(name, record.clone());
+    save_config(home, &cfg)?;
+    Ok(CreatedBot { record, raw_token, raw_pairing_code, raw_client_secret })
+}
+
+pub fn rotate_bot(home: &Path, raw_name: &str) -> anyhow::Result<CreatedBot> {
+    let name = validate_bot_name(raw_name)?;
+    let mut cfg = load_config(home)?;
+    let bot = cfg.bots.get_mut(&name).ok_or_else(|| anyhow!("no bot named '{name}'"))?;
+    let raw_token = random_token("gbot_", 32)?;
+    let raw_pairing_code = random_token("pair_", 12)?;
+    let raw_client_secret = random_token("gbcs_", 24)?;
+    bot.token_hash = sha256_hex(&raw_token);
+    bot.pairing_hash = sha256_hex(&raw_pairing_code);
+    bot.oauth_client_secret_hash = sha256_hex(&raw_client_secret);
+    bot.oauth_tokens.clear();
+    let record = bot.clone();
+    save_config(home, &cfg)?;
+    Ok(CreatedBot { record, raw_token, raw_pairing_code, raw_client_secret })
+}
+
+pub fn remove_bot(home: &Path, raw_name: &str) -> anyhow::Result<BotRecord> {
+    let name = validate_bot_name(raw_name)?;
+    let mut cfg = load_config(home)?;
+    let removed = cfg.bots.remove(&name).ok_or_else(|| anyhow!("no bot named '{name}'"))?;
+    save_config(home, &cfg)?;
+
+    let mut subs = load_subscriptions(home)?;
+    subs.items.retain(|_, s| s.bot != name);
+    save_subscriptions(home, &subs)?;
+
+    let mut oauth = load_oauth(home)?;
+    oauth.pending.retain(|_, p| p.approved_bot.as_deref() != Some(name.as_str()) && p.bot_hint.as_deref() != Some(name.as_str()));
+    save_oauth(home, &oauth)?;
+
+    Ok(removed)
+}
+
+pub fn authenticate_bearer(cfg: &BotsConfig, raw_token: &str, now: u64) -> Option<(String, AuthKind)> {
+    let digest = sha256_hex(raw_token);
+    let mut matched: Option<(String, AuthKind)> = None;
+    for bot in cfg.bots.values() {
+        if ct_eq_str(&bot.token_hash, &digest) && matched.is_none() {
+            matched = Some((bot.name.clone(), AuthKind::StaticToken));
+        }
+        for tok in &bot.oauth_tokens {
+            if tok.expires_at > now && ct_eq_str(&tok.access_hash, &digest) && matched.is_none() {
+                matched = Some((bot.name.clone(), AuthKind::OAuthToken));
+            }
+        }
+    }
+    matched
+}
+
+pub fn verify_pairing_code(bot: &BotRecord, raw_code: &str) -> bool {
+    let digest = sha256_hex(raw_code.trim());
+    ct_eq_str(&bot.pairing_hash, &digest)
+}
+
+pub fn ensure_bot_session(home: &Path, session_id: &str, display_name: &str) -> anyhow::Result<()> {
+    let dir = home.join("sessions");
+    ensure_private_dir(&dir)?;
+    let jsonl = dir.join(format!("{session_id}.jsonl"));
+    if !jsonl.exists() {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let header = json!({
+            "id": session_id,
+            "timestamp": now_millis(),
+            "cwd": cwd.to_string_lossy(),
+            "model": "",
+        });
+        write_private(&jsonl, format!("{header}\n").as_bytes())?;
+    }
+    let title_path = dir.join(format!("{session_id}.title"));
+    write_private(&title_path, display_name.as_bytes())?;
+    Ok(())
+}
+
+pub fn append_session_message(home: &Path, session_id: &str, role: &str, text: &str) -> anyhow::Result<()> {
+    let path = home.join("sessions").join(format!("{session_id}.jsonl"));
+    let existing = std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+    let mut last_id: Option<u64> = None;
+    for line in existing.lines().skip(1) {
+        if let Ok(v) = serde_json::from_str::<Value>(line)
+            && let Some(eid) = v.get("entry_id").and_then(Value::as_u64)
+        {
+            last_id = Some(eid);
+        }
+    }
+    let next_id = last_id.map_or(0, |n| n + 1);
+    let row = json!({
+        "entry_id": next_id,
+        "parent_id": last_id,
+        "timestamp": now_millis(),
+        "message": {
+            "role": role,
+            "content": [{"type": "text", "text": text}]
+        }
+    });
+    let mut f = std::fs::OpenOptions::new().append(true).open(&path)?;
+    writeln!(f, "{row}")?;
+    Ok(())
+}
+
+pub fn read_bot_transcript(home: &Path, session_id: &str, limit: usize) -> Vec<Value> {
+    let path = home.join("sessions").join(format!("{session_id}.jsonl"));
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let mut entries: Vec<Value> = raw
+        .lines()
+        .skip(1)
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter_map(|row| {
+            let msg = row.get("message")?;
+            let role = msg.get("role")?.as_str()?;
+            let text = msg
+                .get("content")?
+                .as_array()?
+                .iter()
+                .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+                .filter_map(|b| b.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n");
+            if text.is_empty() {
+                return None;
+            }
+            let ts = row.get("timestamp").and_then(Value::as_u64).unwrap_or(0);
+            Some(json!({
+                "role": role,
+                "text": strip_untrusted_wrapper(&text),
+                "timestamp_ms": ts,
+            }))
+        })
+        .collect();
+    if entries.len() > limit {
+        let drop_n = entries.len() - limit;
+        entries.drain(0..drop_n);
+    }
+    entries
+}
+
+pub fn strip_untrusted_wrapper(text: &str) -> String {
+    let start_marker = "[UNTRUSTED EXTERNAL BOT MESSAGE";
+    let end_marker = "[END UNTRUSTED EXTERNAL BOT MESSAGE]";
+    if let Some(after_open) = text.strip_prefix(start_marker)
+        && let Some((_, rest)) = after_open.split_once("]\n")
+        && let Some(inner) = rest.strip_suffix(end_marker)
+    {
+        return inner.trim().to_string();
+    }
+    text.to_string()
+}
+
+pub fn canonical_json(v: &Value) -> String {
+    match v {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let parts: Vec<String> = keys
+                .into_iter()
+                .map(|k| format!("{}:{}", serde_json::to_string(k).unwrap_or_default(), canonical_json(&map[k])))
+                .collect();
+            format!("{{{}}}", parts.join(","))
+        }
+        Value::Array(arr) => {
+            let parts: Vec<String> = arr.iter().map(canonical_json).collect();
+            format!("[{}]", parts.join(","))
+        }
+        _ => serde_json::to_string(v).unwrap_or_default(),
+    }
+}
