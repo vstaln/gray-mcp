@@ -36,7 +36,7 @@ pub const COMPLETION: &[(&str, &str)] = &[
     ("tools", "every tool the servers expose"),
     ("doctor", "why a server or tool is failing"),
     ("serve", "run gray itself as an mcp server"),
-    ("bots", "connect outside AI bots (Dots, Duet, Grok Bot)"),
+    ("bots", "let other AI assistants message gray"),
 ];
 
 /// The `plugin/manifest` reply. Tools are deliberately empty: the live set

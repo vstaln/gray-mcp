@@ -25,7 +25,7 @@ pub fn declared() -> Value {
     json!({
         "id": "bots",
         "title": "Bots",
-        "description": "Direct MCP bridge for OpenAI Dots, Claude Duet, and Grok Bot",
+        "description": "Let other AI assistants message Gray, with your approval",
         "icon": "bot",
         "argv": ["bots", "page"],
     })
@@ -48,7 +48,7 @@ pub async fn run(home: &Path, args: &[String]) -> anyhow::Result<()> {
             let name = raw
                 .split_whitespace()
                 .next()
-                .ok_or_else(|| anyhow!("enter a bot name (dots, duet, grok, or custom)"))?;
+                .ok_or_else(|| anyhow!("enter a bot name, such as hermes, mausbot, dots or duet"))?;
             let created = add_bot(home, name, None)?;
             let cfg = load_config(home)?;
             let full = format_add_instructions(
@@ -68,6 +68,8 @@ pub async fn run(home: &Path, args: &[String]) -> anyhow::Result<()> {
             };
             save_ui_note(home, &note);
         }
+        "start" => save_ui_note(home, &start_server(home)?),
+        "stop" => save_ui_note(home, &stop_server(home)?),
         "remove" => {
             let name = args.get(1).ok_or_else(|| anyhow!("missing bot name"))?;
             let removed = remove_bot(home, name)?;
@@ -111,6 +113,11 @@ pub async fn run(home: &Path, args: &[String]) -> anyhow::Result<()> {
                     rotated.record.name
                 ));
             }
+        }
+        "copy-local" => {
+            let url = format!("http://127.0.0.1:{}/mcp", load_config(home)?.port);
+            ensure!(copy_to_clipboard(&url), "clipboard unavailable; the address is {url}");
+            save_ui_note(home, &format!("Copied {url}."));
         }
         "copy-funnel" => {
             let cfg = load_config(home)?;
@@ -285,7 +292,13 @@ fn render_main(home: &Path) -> anyhow::Result<Value> {
                 .count();
             let mut parts = vec![
                 "approval required".to_string(),
-                if oauth_n > 0 { format!("OAuth connected ({oauth_n})") } else { "awaiting connection".to_string() },
+                if oauth_n > 0 {
+                    format!("signed in ({oauth_n})")
+                } else if bot.last_seen_at.is_some() {
+                    "connected".to_string()
+                } else {
+                    "not connected yet".to_string()
+                },
             ];
             if sub_n > 0 {
                 parts.push(format!("MCP Events active ({sub_n})"));
@@ -318,29 +331,34 @@ fn render_main(home: &Path) -> anyhow::Result<Value> {
 
     sections.push(json!({
         "title": "Connected bots",
-        "empty": "No bots added yet. Click Add bot and enter dots, duet, grok, or a custom name.",
+        "empty": "No bots added yet. Click Add bot and enter its name, such as hermes, mausbot, dots or duet.",
         "rows": bot_rows,
     }));
 
     let endpoint_status = if running {
         format!("Listening on 127.0.0.1:{}", cfg.port)
     } else {
-        format!("Stopped — run `gray bots serve --port {}` in a terminal", cfg.port)
+        "Bots can't reach Gray until you start it".to_string()
     };
     sections.push(json!({
-        "title": "Local server & HTTPS tunnel",
-        "fold": !cfg.bots.is_empty() && running && known_url,
+        "title": "Server",
+        "fold": !cfg.bots.is_empty() && running && (known_url || cfg.bots.values().all(|b| b.kind.local())),
         "rows": [
             {
                 "id": "srv-status",
-                "title": if running { "Local MCP server running" } else { "Local MCP server stopped" },
+                "title": if running { "Running" } else { "Stopped" },
                 "detail": endpoint_status,
                 "tone": if running { "ok" } else { "warn" },
+                "actions": [match (running, server_pid(home)) {
+                    (false, _) => json!({"label": "Start", "primary": true, "argv": ["bots", "page", "start"]}),
+                    (true, Some(_)) => json!({"label": "Stop", "argv": ["bots", "page", "stop"]}),
+                    (true, None) => json!({"label": "Copy address", "icon": "copy", "argv": ["bots", "page", "copy-local"]}),
+                }],
             },
             {
                 "id": "public-url",
-                "title": format!("Endpoint: {base_url}/mcp"),
-                "detail": if known_url { "Run your tunnel yourself; Gray never opens tunnels." } else { "Set your public HTTPS URL after starting Tailscale Funnel or cloudflared." },
+                "title": format!("Public address: {base_url}/mcp"),
+                "detail": if known_url { "Only for online assistants. Run the tunnel yourself; Gray never opens one." } else { "Only for online assistants. Start one of these, then set the address above." },
                 "text": format!("Preferred (Tailscale Funnel): {funnel_cmd}\nAlternative (Cloudflare):     {cf_cmd}"),
                 "actions": [
                     {"label": "Copy funnel cmd", "icon": "copy", "argv": ["bots", "page", "copy-funnel"]},
@@ -351,13 +369,13 @@ fn render_main(home: &Path) -> anyhow::Result<Value> {
 
     let mut page = json!({
         "version": 1,
-        "about": "Direct Streamable-HTTP MCP server for OpenAI Dots, Claude Duet, and Grok Bot. Binds 127.0.0.1 only; no third-party relay.",
+        "about": "Let other AI assistants message Gray. Every message waits for your approval. Hermes, OpenMausBot, OpenBot and OpenClaw connect on this computer; ChatGPT, Claude, Grok, Muse and Manus also need a public address.",
         "actions": [
             {
                 "label": "Add bot",
                 "primary": true,
                 "edit": "",
-                "hint": "dots, duet, grok, or a custom name",
+                "hint": "hermes, mausbot, openbot, openclaw, dots, duet, grok, muse, manus, or any name",
                 "save": "Add",
                 "argv": ["bots", "page", "add"],
             },
@@ -436,6 +454,54 @@ fn push_detail(bot: &BotRecord, _cfg: &BotsConfig) -> String {
     } else {
         bot.kind.push_summary().to_string()
     }
+}
+
+fn pid_path(home: &Path) -> PathBuf {
+    bots_dir(home).join("server.pid")
+}
+
+fn server_pid(home: &Path) -> Option<u32> {
+    let pid: u32 = std::fs::read_to_string(pid_path(home)).ok()?.trim().parse().ok()?;
+    let out = Command::new("ps").args(["-ww", "-o", "args=", "-p", &pid.to_string()]).output().ok()?;
+    let args = String::from_utf8_lossy(&out.stdout).into_owned();
+    args.contains("bots serve").then_some(pid)
+}
+
+fn start_server(home: &Path) -> anyhow::Result<String> {
+    let port = load_config(home)?.port;
+    ensure!(!server_listening(port), "port {port} is already in use");
+    let log = std::fs::File::create(bots_dir(home).join("server.log"))?;
+    let mut command = Command::new(std::env::current_exe()?);
+    command
+        .args(["bots", "serve", "--port", &port.to_string()])
+        .env("GRAY_HOME", home)
+        .stdin(Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log);
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    let mut child = command.spawn()?;
+    for _ in 0..50 {
+        if server_listening(port) {
+            write_private(&pid_path(home), child.id().to_string().as_bytes())?;
+            return Ok(format!("Started. Bots on this computer can connect to http://127.0.0.1:{port}/mcp."));
+        }
+        if child.try_wait()?.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let _ = child.kill();
+    let said = std::fs::read_to_string(bots_dir(home).join("server.log")).unwrap_or_default();
+    Err(anyhow!("the bot server did not start: {}", said.trim()))
+}
+
+fn stop_server(home: &Path) -> anyhow::Result<String> {
+    let pid = server_pid(home).ok_or_else(|| anyhow!("the server was started elsewhere; stop it there"))?;
+    let ended = Command::new("kill").arg(pid.to_string()).status()?;
+    ensure!(ended.success(), "could not stop the bot server (process {pid})");
+    let _ = std::fs::remove_file(pid_path(home));
+    Ok("Stopped. Bots can't reach Gray until you start it again.".into())
 }
 
 fn server_listening(port: u16) -> bool {

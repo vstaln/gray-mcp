@@ -38,6 +38,15 @@ pub fn format_add_instructions(
     let (base, known_url) = effective_public_url(cfg);
     let mcp_url = format!("{base}/mcp");
     let (funnel_cmd, cf_cmd) = tunnel_commands(cfg.port);
+    if bot.kind.local() {
+        return format!(
+            "Added '{}'. It runs on this computer, so no public address or tunnel is needed.\nEvery message from it waits for your approval in Gray.\n\n1. Start Gray's bot server: press Start on the Bots page, or run `gray bots serve --port {}`.\n\n2. {}\nThis token is shown once. `gray bots rotate {}` makes a new one.\n",
+            bot.display_name,
+            cfg.port,
+            local_steps(cfg, bot, Some(raw_token)),
+            bot.name
+        );
+    }
     let mut out = String::new();
     out.push_str(&format!("Added bot '{}' ({})\n", bot.name, bot.display_name));
     out.push_str(&format!("Gray chat: {} (session id: {})\n", bot.display_name, bot.session_id));
@@ -78,7 +87,38 @@ pub fn format_add_instructions(
     out
 }
 
+fn local_steps(cfg: &BotsConfig, bot: &BotRecord, raw_token: Option<&str>) -> String {
+    let url = format!("http://127.0.0.1:{}/mcp", cfg.port);
+    let token = raw_token.unwrap_or("YOUR_TOKEN");
+    let how = match bot.kind {
+        BotKind::Hermes => format!(
+            "Connect Hermes: run `hermes mcp add gray --url {url}`, say yes when it asks about authentication, and paste this token:\n   {token}\n   Then start a new Hermes chat or run /reload mcp."
+        ),
+        BotKind::Mausbot => format!(
+            "Connect OpenMausBot: open Apps > MCP servers > Add MCP server, paste this line, then press Add:\n   claude mcp add --transport http gray {url} --header \"Authorization: Bearer {token}\""
+        ),
+        BotKind::Openclaw => format!(
+            "Connect OpenClaw: run this command:\n   openclaw mcp add gray --url {url} --transport streamable-http --header \"Authorization=Bearer {token}\""
+        ),
+        _ => format!(
+            "Connect {}: add a custom MCP server with these details:\n   URL:    {url}\n   Header: Authorization: Bearer {token}",
+            bot.kind.label()
+        ),
+    };
+    format!(
+        "{how}\n\n3. Ask it to message Gray. Approve the message on the Bots page, then ask it to read Gray's reply.\n"
+    )
+}
+
 pub fn format_setup_instructions(cfg: &BotsConfig, bot: &BotRecord) -> String {
+    if bot.kind.local() {
+        return format!(
+            "1. Start Gray's bot server: press Start on the Bots page, or run `gray bots serve --port {}`.\n\n2. {}\nTokens are stored hashed, so YOUR_TOKEN can't be filled in here. `gray bots rotate {}` makes a new one and prints these steps with it.\n",
+            cfg.port,
+            local_steps(cfg, bot, None),
+            bot.name
+        );
+    }
     let (base, _) = effective_public_url(cfg);
     let mcp_url = format!("{base}/mcp");
     let (funnel_cmd, cf_cmd) = tunnel_commands(cfg.port);
@@ -141,7 +181,19 @@ fn vendor_steps(bot: &BotRecord, mcp_url: &str, raw_token: Option<&str>, raw_pai
                gray bots webhook {} <WEBHOOK_URL> --token <WEBHOOK_BEARER_TOKEN>\n",
             bot.name
         ),
-        BotKind::Other => format!(
+        BotKind::Muse => format!(
+            "4. Connect Meta Muse:\n\
+             - In a Muse chat, ask: Connect to my custom MCP server at {mcp_url}\n\
+             - Approve the sign-in it shows; on Gray's page, {pairing_hint}.\n\
+             - Muse has no documented way for Gray to message it first; it calls `bot_read_replies`.\n"
+        ),
+        BotKind::Manus => format!(
+            "4. Connect Manus:\n\
+             - Open Connectors, add a Custom MCP server and enter {mcp_url}\n\
+             - Sign in when asked ({pairing_hint}), or use the header `{bearer_hint}`.\n\
+             - Manus picks up replies by calling `bot_read_replies`.\n"
+        ),
+        _ => format!(
             "4. Connect your MCP client:\n\
              - Streamable HTTP MCP URL: {mcp_url}\n\
              - Authentication: OAuth 2.1 (PKCE S256 + DCR/CIMD; {pairing_hint}) OR HTTP header `{bearer_hint}`.\n\

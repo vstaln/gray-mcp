@@ -25,15 +25,31 @@ pub enum BotKind {
     Dots,
     Duet,
     Grok,
+    Muse,
+    Manus,
+    Hermes,
+    Mausbot,
+    Openbot,
+    Openclaw,
     Other,
 }
 
 impl BotKind {
+    pub fn local(self) -> bool {
+        matches!(self, Self::Hermes | Self::Mausbot | Self::Openbot | Self::Openclaw)
+    }
+
     pub fn from_name(name: &str) -> Self {
         match name.to_ascii_lowercase().as_str() {
             "dots" | "openai-dots" | "chatgpt-dots" | "chatgpt" => Self::Dots,
             "duet" | "claude-duet" | "claude" => Self::Duet,
             "grok" | "grok-bot" | "grokbot" => Self::Grok,
+            "muse" | "meta-muse" => Self::Muse,
+            "manus" | "cue" => Self::Manus,
+            "hermes" | "hermes-agent" => Self::Hermes,
+            "mausbot" | "openmausbot" | "openmaus" | "maus" => Self::Mausbot,
+            "openbot" => Self::Openbot,
+            "openclaw" => Self::Openclaw,
             _ => Self::Other,
         }
     }
@@ -44,7 +60,12 @@ impl BotKind {
             "duet" => Ok(Self::Duet),
             "grok" => Ok(Self::Grok),
             "other" => Ok(Self::Other),
-            other => Err(anyhow!("unknown bot kind '{other}'; expected dots, duet, grok, or other")),
+            other => match Self::from_name(other) {
+                Self::Other => Err(anyhow!(
+                    "unknown bot kind '{other}'; expected dots, duet, grok, muse, manus, hermes, mausbot, openbot, openclaw, or other"
+                )),
+                kind => Ok(kind),
+            },
         }
     }
 
@@ -53,6 +74,12 @@ impl BotKind {
             Self::Dots => "OpenAI Dots",
             Self::Duet => "Claude Duet",
             Self::Grok => "Grok Bot",
+            Self::Muse => "Meta Muse",
+            Self::Manus => "Manus",
+            Self::Hermes => "Hermes Agent",
+            Self::Mausbot => "OpenMausBot",
+            Self::Openbot => "OpenBot",
+            Self::Openclaw => "OpenClaw",
             Self::Other => "Custom MCP Bot",
         }
     }
@@ -63,6 +90,7 @@ impl BotKind {
             (Self::Duet, "duet") => "Claude Duet".into(),
             (Self::Grok, "grok") => "Grok Bot".into(),
             (Self::Other, _) => name.to_string(),
+            (kind, _) if Self::from_name(name) == kind => kind.label().into(),
             (kind, _) => format!("{} ({name})", kind.label()),
         }
     }
@@ -72,6 +100,10 @@ impl BotKind {
             Self::Dots => "MCP Events webhook push supported",
             Self::Duet => "poll only (no documented push from Anthropic)",
             Self::Grok => "optional Grok Bot routine webhook push",
+            Self::Hermes | Self::Mausbot | Self::Openbot | Self::Openclaw => {
+                "on this computer, checks for replies itself"
+            }
+            Self::Muse | Self::Manus => "checks for replies itself",
             Self::Other => "MCP Events webhook push or polling",
         }
     }

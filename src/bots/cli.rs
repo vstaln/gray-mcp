@@ -255,7 +255,7 @@ pub fn format_list(home: &Path) -> anyhow::Result<String> {
     let cfg = load_config(home)?;
     if cfg.bots.is_empty() {
         return Ok(
-            "No bots configured. Run `gray bots add dots`, `gray bots add duet`, or `gray bots add grok`.\n".into()
+            "No bots yet. Add one by name, for example `gray bots add hermes` or `gray bots add dots`.\n".into()
         );
     }
     let queue = load_queue(home).unwrap_or_default();
@@ -498,7 +498,7 @@ pub async fn run_slash(argv: &[String]) -> String {
             None => Err(anyhow!("usage: /bots setup <name>")),
         },
         _ => Ok(
-            "Usage: /bots [list | approvals | approve <id> | deny <id> | setup <name> | send <name> <message>]\nRun `gray bots add <dots|duet|grok|name>` or `gray bots serve` in your terminal to manage credentials and start the HTTP server."
+            "Usage: /bots [list | approvals | approve <id> | deny <id> | setup <name> | send <name> <message>]\nRun `gray bots add <hermes|mausbot|dots|duet|grok|name>` or `gray bots serve` in your terminal to manage credentials and start the HTTP server."
                 .into(),
         ),
     };
