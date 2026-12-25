@@ -9,13 +9,14 @@ use serde_json::{Value, json};
 use url::Url;
 
 use crate::bots::cli::{
-    approve_oauth_request, approve_request, deny_oauth_request, deny_request, send_outbound_message,
+    approve_oauth_request, approve_request, deny_oauth_request, deny_request, describe_auth, redirect_host,
+    send_outbound_message,
 };
 use crate::bots::setup::{effective_public_url, format_add_instructions, format_setup_instructions, tunnel_commands};
 use crate::bots::store::{
-    BotRecord, BotsConfig, RequestStatus, add_bot, bots_dir, load_config, load_oauth, load_queue,
-    load_subscriptions, now_secs, remove_bot, rotate_bot, save_config, validate_bot_name,
-    write_private,
+    BotRecord, BotsConfig, PAIRING_TTL_SECS, RequestStatus, add_bot, bots_dir, load_config, load_oauth, load_queue,
+    load_subscriptions, new_pairing_code, now_secs, remove_bot, rotate_bot, save_config, validate_bot_name,
+    visible_text, write_private,
 };
 
 const NOTE_TTL_SECS: u64 = 20;
@@ -44,8 +45,11 @@ pub async fn run(home: &Path, args: &[String]) -> anyhow::Result<()> {
         }
         "add" => {
             let raw = args[1..].join(" ");
-            let name = raw.split_whitespace().next().ok_or_else(|| anyhow!("enter a bot name (dots, duet, grok, or custom)"))?;
-            let created = add_bot(home, name, None, false)?;
+            let name = raw
+                .split_whitespace()
+                .next()
+                .ok_or_else(|| anyhow!("enter a bot name (dots, duet, grok, or custom)"))?;
+            let created = add_bot(home, name, None)?;
             let cfg = load_config(home)?;
             let full = format_add_instructions(
                 &cfg,
@@ -57,7 +61,10 @@ pub async fn run(home: &Path, args: &[String]) -> anyhow::Result<()> {
             let note = if copy_to_clipboard(&full) {
                 format!("Added '{}' and copied one-time setup + credentials to clipboard.", created.record.display_name)
             } else {
-                format!("Added '{}'. Clipboard unavailable; run `gray bots rotate {}` in terminal to print fresh credentials.", created.record.display_name, created.record.name)
+                format!(
+                    "Added '{}'. Clipboard unavailable; run `gray bots rotate {}` in terminal to print fresh credentials.",
+                    created.record.display_name, created.record.name
+                )
             };
             save_ui_note(home, &note);
         }
@@ -74,7 +81,9 @@ pub async fn run(home: &Path, args: &[String]) -> anyhow::Result<()> {
             if copy_to_clipboard(&text) {
                 save_ui_note(home, &format!("Copied setup for '{}' to clipboard.", bot.display_name));
             } else {
-                return Err(anyhow!("no clipboard utility found (tried wl-copy, xclip, xsel, pbcopy); run `gray bots setup {name}`"));
+                return Err(anyhow!(
+                    "no clipboard utility found (tried wl-copy, xclip, xsel, pbcopy); run `gray bots setup {name}`"
+                ));
             }
         }
         "rotate-copy" => {
@@ -89,9 +98,18 @@ pub async fn run(home: &Path, args: &[String]) -> anyhow::Result<()> {
                 &rotated.raw_client_secret,
             );
             if copy_to_clipboard(&text) {
-                save_ui_note(home, &format!("Rotated '{}' credentials and copied fresh setup to clipboard.", rotated.record.display_name));
+                save_ui_note(
+                    home,
+                    &format!(
+                        "Rotated '{}' credentials and copied fresh setup to clipboard.",
+                        rotated.record.display_name
+                    ),
+                );
             } else {
-                return Err(anyhow!("rotated credentials, but no clipboard utility found; run `gray bots rotate {}` in terminal", rotated.record.name));
+                return Err(anyhow!(
+                    "rotated credentials, but no clipboard utility found; run `gray bots rotate {}` in terminal",
+                    rotated.record.name
+                ));
             }
         }
         "copy-funnel" => {
@@ -120,19 +138,25 @@ pub async fn run(home: &Path, args: &[String]) -> anyhow::Result<()> {
                 save_ui_note(home, &format!("Saved public HTTPS URL {clean}."));
             }
         }
-        "toggle-auto" => {
-            let name = validate_bot_name(args.get(1).ok_or_else(|| anyhow!("missing bot name"))?)?;
-            let mut cfg = load_config(home)?;
-            let bot = cfg.bots.get_mut(&name).ok_or_else(|| anyhow!("no bot named '{name}'"))?;
-            bot.auto_approve = !bot.auto_approve;
-            let state = if bot.auto_approve { "enabled" } else { "disabled (manual approval)" };
-            let label = bot.display_name.clone();
-            save_config(home, &cfg)?;
-            save_ui_note(home, &format!("Auto-approve for '{label}' {state}."));
+        "pair-copy" => {
+            let name = args.get(1).ok_or_else(|| anyhow!("missing bot name"))?;
+            let (bot, code) = new_pairing_code(home, name)?;
+            if copy_to_clipboard(&code) {
+                save_ui_note(
+                    home,
+                    &format!(
+                        "Copied a new pairing code for '{}'. It works once and expires in {} minutes.",
+                        bot.display_name,
+                        PAIRING_TTL_SECS / 60
+                    ),
+                );
+            } else {
+                return Err(anyhow!("no clipboard utility found; run `gray bots pair {}` in a terminal", bot.name));
+            }
         }
         "approve" => {
             let id = args.get(1).ok_or_else(|| anyhow!("missing request id"))?;
-            let _ = approve_request(home, Some(id)).await?;
+            let _ = approve_request(home, id).await?;
             save_ui_note(home, &format!("Approved request {id} and sent reply."));
         }
         "deny" => {
@@ -172,11 +196,7 @@ fn render_main(home: &Path) -> anyhow::Result<Value> {
     let (base_url, known_url) = effective_public_url(&cfg);
     let (funnel_cmd, cf_cmd) = tunnel_commands(cfg.port);
 
-    let pending_msgs: Vec<_> = queue
-        .requests
-        .iter()
-        .filter(|r| r.status == RequestStatus::Pending)
-        .collect();
+    let pending_msgs: Vec<_> = queue.requests.iter().filter(|r| r.status == RequestStatus::Pending).collect();
     let pending_auth: Vec<_> = oauth
         .pending
         .values()
@@ -206,7 +226,7 @@ fn render_main(home: &Path) -> anyhow::Result<Value> {
                 "id": format!("req-{}", r.id),
                 "title": format!("Message from {bot_label}"),
                 "detail": format!("Waiting for approval ({})", ago(r.created_at, now)),
-                "text": r.text,
+                "text": literal_block(&r.text),
                 "tone": "warn",
                 "actions": [
                     {"label": "Approve", "primary": true, "argv": ["bots", "page", "approve", r.id]},
@@ -215,16 +235,17 @@ fn render_main(home: &Path) -> anyhow::Result<Value> {
             }));
         }
         for p in &pending_auth {
-            let target_bot = p
-                .bot_hint
-                .as_deref()
-                .or_else(|| cfg.bots.keys().next().map(String::as_str))
-                .unwrap_or("");
+            let targets: Vec<&str> = match p.bot_hint.as_deref() {
+                Some(name) => vec![name],
+                None => cfg.bots.keys().map(String::as_str).collect(),
+            };
+            let host = redirect_host(p);
             let mut actions = Vec::new();
-            if !target_bot.is_empty() {
+            for target_bot in targets {
                 actions.push(json!({
                     "label": format!("Approve for {target_bot}"),
                     "primary": true,
+                    "confirm": format!("Give {host} access as {target_bot}?"),
                     "argv": ["bots", "page", "approve-auth", p.id, target_bot],
                 }));
             }
@@ -234,8 +255,9 @@ fn render_main(home: &Path) -> anyhow::Result<Value> {
             }));
             rows.push(json!({
                 "id": format!("auth-{}", p.id),
-                "title": format!("OAuth sign-in from {}", p.client_id),
-                "detail": format!("Scope: {} ({})", p.scope, ago(p.created_at, now)),
+                "title": format!("Sign-in request returning to {host}"),
+                "detail": format!("Waiting for approval ({})", ago(p.created_at, now)),
+                "text": literal_block(&describe_auth(&cfg, p)),
                 "tone": "warn",
                 "actions": actions,
             }));
@@ -262,7 +284,7 @@ fn render_main(home: &Path) -> anyhow::Result<Value> {
                 .filter(|s| s.bot == bot.name && s.expires_at > now)
                 .count();
             let mut parts = vec![
-                if bot.auto_approve { "auto-approve".to_string() } else { "manual approval".to_string() },
+                "approval required".to_string(),
                 if oauth_n > 0 { format!("OAuth connected ({oauth_n})") } else { "awaiting connection".to_string() },
             ];
             if sub_n > 0 {
@@ -368,6 +390,7 @@ fn render_bot(home: &Path, raw_name: &str) -> anyhow::Result<Value> {
         "actions": [
             {"label": "Open chat", "primary": true, "session": bot.session_id},
             {"label": "Copy setup", "icon": "copy", "argv": ["bots", "page", "copy-setup", bot.name]},
+            {"label": "New pairing code", "icon": "copy", "argv": ["bots", "page", "pair-copy", bot.name]},
             {"label": "Rotate & copy credentials", "confirm": "Revoke existing credentials and copy new ones?", "argv": ["bots", "page", "rotate-copy", bot.name]},
             {"label": "Message bot", "edit": "", "hint": "Message to post in this bot's chat (pushed if supported)", "save": "Send", "argv": ["bots", "page", "send", bot.name]},
             {"label": "Remove", "confirm": "Remove this bot and revoke its access?", "argv": ["bots", "page", "remove", bot.name]},
@@ -378,14 +401,8 @@ fn render_bot(home: &Path, raw_name: &str) -> anyhow::Result<Value> {
                 "rows": [
                     {
                         "id": "policy",
-                        "title": "Auto-approve incoming requests",
-                        "detail": if bot.auto_approve {
-                            "Enabled: Gray acts immediately when this bot sends a message."
-                        } else {
-                            "Off (safe default): incoming messages wait for your approval on this computer."
-                        },
-                        "on": bot.auto_approve,
-                        "toggle": ["bots", "page", "toggle-auto", bot.name],
+                        "title": "Approval required",
+                        "detail": "Every message from this bot waits for your approval on this computer.",
                     },
                     {
                         "id": "push",
@@ -404,6 +421,13 @@ fn render_bot(home: &Path, raw_name: &str) -> anyhow::Result<Value> {
             }
         ]
     }))
+}
+
+fn literal_block(raw: &str) -> String {
+    let text = visible_text(raw);
+    let longest = text.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    let fence = "`".repeat(longest.max(2) + 1);
+    format!("{fence}text\n{text}\n{fence}")
 }
 
 fn push_detail(bot: &BotRecord, _cfg: &BotsConfig) -> String {
@@ -457,12 +481,8 @@ fn copy_to_clipboard(text: &str) -> bool {
         ("pbcopy", &[]),
     ];
     for (bin, args) in candidates {
-        if let Ok(mut child) = Command::new(bin)
-            .args(*args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
+        if let Ok(mut child) =
+            Command::new(bin).args(*args).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
         {
             if let Some(mut stdin) = child.stdin.take() {
                 let _ = stdin.write_all(text.as_bytes());

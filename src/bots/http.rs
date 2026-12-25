@@ -19,26 +19,39 @@ use serde_json::{Value, json};
 use url::Url;
 
 use crate::bots::deliver::{
-    build_pinned_client, push_reply_to_bot, run_bot_turn, validate_public_https_url,
-    verify_event_callback,
+    MAX_FETCH_BYTES, build_pinned_client, read_capped, validate_public_https_url, verify_event_callback,
 };
 use crate::bots::setup::detect_tailscale_host;
 use crate::bots::store::{
-    BotRecord, BotRequest, BotsConfig, EventSubscription, OAuthClient, OAuthTokenRecord,
-    PendingAuth, RequestStatus, authenticate_bearer, canonical_json, ct_eq_str, decode_whsec,
-    ensure_bot_session, load_config, load_oauth, load_queue, load_subscriptions, now_secs,
-    random_token, read_bot_transcript, save_config, save_oauth, save_queue, save_subscriptions,
-    sha256_b64url, sha256_hex, verify_pairing_code,
+    BotRecord, BotRequest, BotsConfig, EventSubscription, OAuthClient, OAuthTokenRecord, PendingAuth, RequestStatus,
+    authenticate_bearer, canonical_json, consume_pairing_code, ct_eq_str, decode_whsec, load_config, load_oauth,
+    load_queue, load_subscriptions, now_secs, random_token, read_bot_transcript, save_config, save_oauth, save_queue,
+    save_subscriptions, sha256_b64url, sha256_hex, visible_text,
 };
 
 pub const MAX_BODY_BYTES: usize = 64 * 1024;
 const MAX_MESSAGE_BYTES: usize = 32 * 1024;
-const MCP_RATE_LIMIT: usize = 60;
-const OAUTH_RATE_LIMIT: usize = 25;
+const BOT_RATE_LIMIT: usize = 60;
+const META_LIMITS: Limits = Limits { class: "meta", per_client: 60, total: 240 };
+const MCP_LIMITS: Limits = Limits { class: "mcp", per_client: 60, total: 240 };
+const REGISTER_LIMITS: Limits = Limits { class: "register", per_client: 25, total: 40 };
+const AUTHORIZE_LIMITS: Limits = Limits { class: "authorize", per_client: 25, total: 40 };
+const APPROVE_LIMITS: Limits = Limits { class: "approve", per_client: 25, total: 120 };
+const TOKEN_LIMITS: Limits = Limits { class: "token", per_client: 25, total: 120 };
+const CIMD_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_CLIENT_NAME_CHARS: usize = 100;
+const MAX_REDIRECT_URI_BYTES: usize = 2048;
+const MAX_AUTHORIZE_QUERY_BYTES: usize = 8 * 1024;
 const RATE_WINDOW: Duration = Duration::from_secs(60);
 const ACCESS_TOKEN_TTL: u64 = 3600;
 const AUTH_CODE_TTL: u64 = 600;
 const SUB_TTL: u64 = 24 * 3600;
+
+struct Limits {
+    class: &'static str,
+    per_client: usize,
+    total: usize,
+}
 
 struct RateLimiter {
     buckets: Mutex<HashMap<String, VecDeque<Instant>>>,
@@ -49,20 +62,21 @@ impl RateLimiter {
         Self { buckets: Mutex::new(HashMap::new()) }
     }
 
-    fn check(&self, key: &str, max_reqs: usize) -> bool {
+    fn check(&self, wanted: &[(String, usize)]) -> bool {
         let now = Instant::now();
         let mut map = self.buckets.lock().unwrap_or_else(|p| p.into_inner());
-        if map.len() > 1024 {
-            map.retain(|_, q| q.back().is_some_and(|t| now.duration_since(*t) < RATE_WINDOW));
-        }
-        let q = map.entry(key.to_string()).or_default();
-        while q.front().is_some_and(|t| now.duration_since(*t) >= RATE_WINDOW) {
-            q.pop_front();
-        }
-        if q.len() >= max_reqs {
+        map.retain(|_, q| {
+            while q.front().is_some_and(|t| now.duration_since(*t) >= RATE_WINDOW) {
+                q.pop_front();
+            }
+            !q.is_empty()
+        });
+        if wanted.iter().any(|(key, max)| map.get(key).is_some_and(|q| q.len() >= *max)) {
             return false;
         }
-        q.push_back(now);
+        for (key, _) in wanted {
+            map.entry(key.clone()).or_default().push_back(now);
+        }
         true
     }
 }
@@ -73,20 +87,10 @@ struct ServerState {
     public_url_override: Option<String>,
     tailscale_host: Option<String>,
     limiter: RateLimiter,
-    bot_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     state_lock: tokio::sync::Mutex<()>,
 }
 
 impl ServerState {
-    fn bot_lock(&self, bot: &str) -> Arc<tokio::sync::Mutex<()>> {
-        self.bot_locks
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .entry(bot.to_string())
-            .or_default()
-            .clone()
-    }
-
     fn allowed_hosts(&self, cfg: &BotsConfig) -> Vec<String> {
         let mut hosts = vec![
             "127.0.0.1".to_string(),
@@ -145,9 +149,8 @@ impl ServerState {
             && !host.is_empty()
         {
             let lower = host.to_ascii_lowercase();
-            let is_local = lower.starts_with("127.0.0.1")
-                || lower.starts_with("localhost")
-                || lower.starts_with("[::1]");
+            let is_local =
+                lower.starts_with("127.0.0.1") || lower.starts_with("localhost") || lower.starts_with("[::1]");
             let proto = headers
                 .get("x-forwarded-proto")
                 .and_then(|v| v.to_str().ok())
@@ -161,15 +164,24 @@ impl ServerState {
         format!("http://127.0.0.1:{}", self.port)
     }
 
-    fn client_bucket_key(&self, headers: &HeaderMap, prefix: &str) -> String {
-        let fwd = headers
-            .get("x-forwarded-for")
+    fn allow_unauthenticated(&self, headers: &HeaderMap, limits: &Limits) -> bool {
+        let client = headers
+            .get_all("x-forwarded-for")
+            .iter()
+            .next_back()
             .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.split(',').next())
+            .and_then(|s| s.rsplit(',').next())
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("local");
-        format!("{prefix}:{fwd}")
+        self.limiter.check(&[
+            (format!("{}:all", limits.class), limits.total),
+            (format!("{}:client:{client}", limits.class), limits.per_client),
+        ])
+    }
+
+    fn refuse_unauthorized(&self, headers: &HeaderMap, origin: &str) -> Response {
+        if self.allow_unauthenticated(headers, &MCP_LIMITS) { unauthorized_mcp(origin) } else { rate_limited() }
     }
 }
 
@@ -185,7 +197,8 @@ fn is_allowed_origin(origin: &str, allowed_hosts: &[String]) -> bool {
         Some(p) => format!("{lower}:{p}"),
         None => lower.clone(),
     };
-    if matches!(url.scheme(), "http" | "https") && matches!(lower.as_str(), "127.0.0.1" | "localhost" | "[::1]" | "::1") {
+    if matches!(url.scheme(), "http" | "https") && matches!(lower.as_str(), "127.0.0.1" | "localhost" | "[::1]" | "::1")
+    {
         return allowed_hosts.iter().any(|h| h == &host_port);
     }
     if url.scheme() == "https" {
@@ -205,7 +218,8 @@ fn rate_limited() -> Response {
 }
 
 fn check_content_length(headers: &HeaderMap) -> Result<(), Response> {
-    if let Some(len) = headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|s| s.parse::<usize>().ok())
+    if let Some(len) =
+        headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|s| s.parse::<usize>().ok())
         && len > MAX_BODY_BYTES
     {
         return Err(text_error(StatusCode::PAYLOAD_TOO_LARGE, "request body exceeds 64 KiB limit"));
@@ -221,7 +235,6 @@ pub async fn serve(home: PathBuf, port: u16, public_url: Option<String>) -> anyh
         public_url_override: public_url.map(|u| u.trim().trim_end_matches('/').to_string()),
         tailscale_host: detect_tailscale_host(),
         limiter: RateLimiter::new(),
-        bot_locks: Mutex::new(HashMap::new()),
         state_lock: tokio::sync::Mutex::new(()),
     });
 
@@ -239,9 +252,7 @@ pub async fn serve(home: PathBuf, port: u16, public_url: Option<String>) -> anyh
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(state);
 
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .with_context(|| format!("bind {addr}"))?;
+    let listener = tokio::net::TcpListener::bind(addr).await.with_context(|| format!("bind {addr}"))?;
     eprintln!("gray bots MCP server listening on http://{addr}/mcp (127.0.0.1 only)");
     axum::serve(listener, app).await.context("serve bots HTTP server")
 }
@@ -250,6 +261,9 @@ async fn health(State(st): State<Arc<ServerState>>, headers: HeaderMap) -> Respo
     let cfg = load_config(&st.home).unwrap_or_default();
     if let Err(r) = st.validate_host_and_origin(&cfg, &headers) {
         return r;
+    }
+    if !st.allow_unauthenticated(&headers, &META_LIMITS) {
+        return rate_limited();
     }
     Json(json!({"ok": true, "bind": format!("127.0.0.1:{}", st.port), "bots": cfg.bots.len()})).into_response()
 }
@@ -272,6 +286,9 @@ fn build_protected_resource_meta(st: &ServerState, headers: &HeaderMap, path: &s
     if let Err(r) = st.validate_host_and_origin(&cfg, headers) {
         return r;
     }
+    if !st.allow_unauthenticated(headers, &META_LIMITS) {
+        return rate_limited();
+    }
     let origin = st.public_origin(&cfg, headers);
     Json(json!({
         "resource": format!("{origin}{path}"),
@@ -286,6 +303,9 @@ async fn auth_server_meta(State(st): State<Arc<ServerState>>, headers: HeaderMap
     let cfg = load_config(&st.home).unwrap_or_default();
     if let Err(r) = st.validate_host_and_origin(&cfg, &headers) {
         return r;
+    }
+    if !st.allow_unauthenticated(&headers, &META_LIMITS) {
+        return rate_limited();
     }
     let origin = st.public_origin(&cfg, &headers);
     Json(json!({
@@ -313,11 +333,7 @@ struct RegisterReq {
     token_endpoint_auth_method: Option<String>,
 }
 
-async fn oauth_register(
-    State(st): State<Arc<ServerState>>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
+async fn oauth_register(State(st): State<Arc<ServerState>>, headers: HeaderMap, body: Bytes) -> Response {
     let cfg = load_config(&st.home).unwrap_or_default();
     if let Err(r) = st.validate_host_and_origin(&cfg, &headers) {
         return r;
@@ -328,7 +344,7 @@ async fn oauth_register(
     if body.len() > MAX_BODY_BYTES {
         return text_error(StatusCode::PAYLOAD_TOO_LARGE, "request body exceeds 64 KiB limit");
     }
-    if !st.limiter.check(&st.client_bucket_key(&headers, "oauth"), OAUTH_RATE_LIMIT) {
+    if !st.allow_unauthenticated(&headers, &REGISTER_LIMITS) {
         return rate_limited();
     }
     let Ok(req) = serde_json::from_slice::<RegisterReq>(&body) else {
@@ -338,7 +354,7 @@ async fn oauth_register(
         return text_error(StatusCode::BAD_REQUEST, "redirect_uris must have 1..=16 entries");
     }
     for uri in &req.redirect_uris {
-        if !is_valid_redirect_uri(uri) {
+        if uri.len() > MAX_REDIRECT_URI_BYTES || !is_valid_redirect_uri(uri) {
             return text_error(StatusCode::BAD_REQUEST, "invalid redirect_uri; must be https or loopback http");
         }
     }
@@ -360,7 +376,7 @@ async fn oauth_register(
     let client = OAuthClient {
         client_id: client_id.clone(),
         client_secret_hash: raw_secret.as_deref().map(sha256_hex),
-        client_name: req.client_name.clone(),
+        client_name: req.client_name.as_deref().map(short_name),
         redirect_uris: req.redirect_uris.clone(),
         token_endpoint_auth_method: auth_method.clone(),
         created_at: now_secs(),
@@ -368,7 +384,9 @@ async fn oauth_register(
     {
         let _guard = st.state_lock.lock().await;
         let mut oauth = load_oauth(&st.home).unwrap_or_default();
-        oauth.clients.insert(client_id.clone(), client);
+        if !oauth.add_client(&cfg, client) {
+            return text_error(StatusCode::SERVICE_UNAVAILABLE, "too many registered clients");
+        }
         if let Err(e) = save_oauth(&st.home, &oauth) {
             return text_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
         }
@@ -389,6 +407,18 @@ async fn oauth_register(
         out["client_secret_expires_at"] = json!(0);
     }
     (StatusCode::CREATED, Json(out)).into_response()
+}
+
+fn short_name(raw: &str) -> String {
+    raw.chars().take(MAX_CLIENT_NAME_CHARS).collect()
+}
+
+async fn fetch_client_metadata(client_id: &str) -> anyhow::Result<Value> {
+    let (url, host, addr) = validate_public_https_url(client_id).await?;
+    let resp = build_pinned_client(&host, addr)?.get(url).send().await.context("fetch CIMD metadata")?;
+    ensure!(resp.status().is_success(), "CIMD document returned HTTP {}", resp.status());
+    let bytes = read_capped(resp, MAX_FETCH_BYTES).await.context("read CIMD body")?;
+    serde_json::from_slice(&bytes).context("parse CIMD JSON")
 }
 
 fn is_valid_redirect_uri(raw: &str) -> bool {
@@ -421,21 +451,15 @@ async fn resolve_oauth_client(
         return Ok((Some(bot.display_name.clone()), Some(bot.name.clone())));
     }
     if client_id.starts_with("https://") {
-        let (url, host, addr) = validate_public_https_url(client_id).await?;
-        let client = build_pinned_client(&host, addr)?;
-        let resp = client.get(url).send().await.context("fetch CIMD metadata")?;
-        ensure!(resp.status().is_success(), "CIMD document returned HTTP {}", resp.status());
-        let bytes = resp.bytes().await.context("read CIMD body")?;
-        ensure!(bytes.len() <= 16 * 1024, "CIMD document too large");
-        let doc: Value = serde_json::from_slice(&bytes).context("parse CIMD JSON")?;
+        let doc = tokio::time::timeout(CIMD_TIMEOUT, fetch_client_metadata(client_id))
+            .await
+            .map_err(|_| anyhow!("CIMD fetch timed out after {}s", CIMD_TIMEOUT.as_secs()))??;
         let doc_id = doc.get("client_id").and_then(Value::as_str).unwrap_or("");
         ensure!(doc_id == client_id, "CIMD client_id mismatch");
-        let uris = doc.get("redirect_uris").and_then(Value::as_array).ok_or_else(|| anyhow!("CIMD missing redirect_uris"))?;
-        ensure!(
-            uris.iter().filter_map(Value::as_str).any(|u| u == redirect_uri),
-            "redirect_uri not listed in CIMD"
-        );
-        let name = doc.get("client_name").and_then(Value::as_str).map(str::to_string);
+        let uris =
+            doc.get("redirect_uris").and_then(Value::as_array).ok_or_else(|| anyhow!("CIMD missing redirect_uris"))?;
+        ensure!(uris.iter().filter_map(Value::as_str).any(|u| u == redirect_uri), "redirect_uri not listed in CIMD");
+        let name = doc.get("client_name").and_then(Value::as_str).map(short_name);
         return Ok((name, None));
     }
     Err(anyhow!("unknown client_id"))
@@ -456,13 +480,7 @@ fn is_allowed_predefined_redirect(raw: &str) -> bool {
     }
     matches!(
         host.as_str(),
-        "chatgpt.com"
-            | "chat.openai.com"
-            | "claude.ai"
-            | "grok.com"
-            | "x.com"
-            | "cursor.com"
-            | "api.cursor.com"
+        "chatgpt.com" | "chat.openai.com" | "claude.ai" | "grok.com" | "x.com" | "cursor.com" | "api.cursor.com"
     ) || host.ends_with(".openai.com")
         || host.ends_with(".chatgpt.com")
         || host.ends_with(".claude.ai")
@@ -487,14 +505,18 @@ struct AuthorizeQuery {
 async fn oauth_authorize_get(
     State(st): State<Arc<ServerState>>,
     headers: HeaderMap,
+    uri: axum::http::Uri,
     Query(q): Query<AuthorizeQuery>,
 ) -> Response {
     let cfg = load_config(&st.home).unwrap_or_default();
     if let Err(r) = st.validate_host_and_origin(&cfg, &headers) {
         return r;
     }
-    if !st.limiter.check(&st.client_bucket_key(&headers, "oauth"), OAUTH_RATE_LIMIT) {
+    if !st.allow_unauthenticated(&headers, &AUTHORIZE_LIMITS) {
         return rate_limited();
+    }
+    if uri.query().is_some_and(|raw| raw.len() > MAX_AUTHORIZE_QUERY_BYTES) {
+        return text_error(StatusCode::URI_TOO_LONG, "authorization request is too long");
     }
     if q.response_type.as_deref() != Some("code") {
         return text_error(StatusCode::BAD_REQUEST, "response_type must be code");
@@ -513,10 +535,11 @@ async fn oauth_authorize_get(
         return text_error(StatusCode::BAD_REQUEST, "code_challenge_method must be S256");
     }
     let oauth_snapshot = load_oauth(&st.home).unwrap_or_default();
-    let (client_label, predefined_bot) = match resolve_oauth_client(&cfg, &oauth_snapshot, &client_id, &redirect_uri).await {
-        Ok(v) => v,
-        Err(e) => return text_error(StatusCode::BAD_REQUEST, &e.to_string()),
-    };
+    let (client_label, predefined_bot) =
+        match resolve_oauth_client(&cfg, &oauth_snapshot, &client_id, &redirect_uri).await {
+            Ok(v) => v,
+            Err(e) => return text_error(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+        };
     if cfg.bots.is_empty() {
         return text_error(StatusCode::BAD_REQUEST, "no bots registered; run `gray bots add <name>` first");
     }
@@ -527,15 +550,16 @@ async fn oauth_authorize_get(
     let scope = q.scope.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "bot:chat offline_access".into());
     let bot_hint = predefined_bot.or_else(|| q.bot.filter(|b| cfg.bots.contains_key(b)));
     let pending = PendingAuth {
-        id: auth_id.clone(),
+        id: auth_id,
         client_id: client_id.clone(),
+        client_name: client_label,
         redirect_uri,
         state: q.state,
-        scope: scope.clone(),
+        scope,
         resource: q.resource,
         code_challenge,
         code_challenge_method: method,
-        bot_hint: bot_hint.clone(),
+        bot_hint,
         approved_bot: None,
         code_hash: None,
         denied: false,
@@ -543,24 +567,18 @@ async fn oauth_authorize_get(
         created_at: now,
         expires_at: now + AUTH_CODE_TTL,
     };
+    let page = authorize_page(StatusCode::OK, &pending, &cfg, pending.bot_hint.as_deref(), None);
     {
         let _guard = st.state_lock.lock().await;
         let mut oauth = load_oauth(&st.home).unwrap_or_default();
-        oauth.pending.retain(|_, p| p.expires_at > now && !p.used);
-        oauth.pending.insert(auth_id.clone(), pending);
+        if !oauth.add_pending(pending) {
+            return text_error(StatusCode::SERVICE_UNAVAILABLE, "too many pending authorizations");
+        }
         if let Err(e) = save_oauth(&st.home, &oauth) {
             return text_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
         }
     }
-    let html = render_authorize_html(
-        &auth_id,
-        client_label.as_deref().unwrap_or(&client_id),
-        &scope,
-        &cfg,
-        bot_hint.as_deref(),
-        None,
-    );
-    html_response(StatusCode::OK, html)
+    page
 }
 
 #[derive(Deserialize)]
@@ -582,11 +600,12 @@ async fn oauth_authorize_post(
     if let Err(r) = st.validate_host_and_origin(&cfg, &headers) {
         return r;
     }
-    if !st.limiter.check(&st.client_bucket_key(&headers, "oauth"), OAUTH_RATE_LIMIT) {
+    if !st.allow_unauthenticated(&headers, &APPROVE_LIMITS) {
         return rate_limited();
     }
     let now = now_secs();
     let _guard = st.state_lock.lock().await;
+    let mut cfg = load_config(&st.home).unwrap_or_default();
     let mut oauth = load_oauth(&st.home).unwrap_or_default();
     let Some(pending) = oauth.pending.get_mut(&form.auth_id) else {
         return text_error(StatusCode::BAD_REQUEST, "authorization request expired or unknown");
@@ -597,31 +616,32 @@ async fn oauth_authorize_post(
     if form.decision == "deny" || pending.denied {
         pending.denied = true;
         pending.used = true;
-        let redir = append_query(&pending.redirect_uri, &[("error", "access_denied"), ("state", pending.state.as_deref().unwrap_or(""))]);
+        let redir = append_query(
+            &pending.redirect_uri,
+            &[("error", "access_denied"), ("state", pending.state.as_deref().unwrap_or(""))],
+        );
         let _ = save_oauth(&st.home, &oauth);
         return Redirect::to(&redir).into_response();
     }
     let target_bot_name = pending.approved_bot.clone().unwrap_or_else(|| form.bot.clone());
-    let Some(bot) = cfg.bots.get(&target_bot_name) else {
+    let Some(bot) = cfg.bots.get_mut(&target_bot_name) else {
         return text_error(StatusCode::BAD_REQUEST, "selected bot does not exist");
     };
-    let locally_approved = pending.approved_bot.as_deref() == Some(bot.name.as_str());
-    let code_valid = !form.pairing_code.trim().is_empty() && verify_pairing_code(bot, &form.pairing_code);
-    if !locally_approved && !code_valid {
-        let html = render_authorize_html(
-            &pending.id,
-            &pending.client_id,
-            &pending.scope,
-            &cfg,
-            Some(&bot.name),
-            Some("Invalid pairing code. Enter the pairing code printed by `gray bots add`, or approve locally via `gray bots approve-auth` / the Bots desktop page."),
-        );
-        return html_response(StatusCode::UNAUTHORIZED, html);
+    if pending.approved_bot.is_none() {
+        if !consume_pairing_code(bot, &form.pairing_code, now) {
+            let why = format!(
+                "That pairing code is wrong, already used or expired. Run `gray bots pair {target_bot_name}` for a fresh one, or approve locally with `gray bots approve-auth` or the Bots desktop page."
+            );
+            return authorize_page(StatusCode::UNAUTHORIZED, pending, &cfg, Some(&target_bot_name), Some(&why));
+        }
+        if let Err(e) = save_config(&st.home, &cfg) {
+            return text_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        }
     }
     let Ok(code) = random_token("ac_", 24) else {
         return text_error(StatusCode::INTERNAL_SERVER_ERROR, "random error");
     };
-    pending.approved_bot = Some(bot.name.clone());
+    pending.approved_bot = Some(target_bot_name);
     pending.code_hash = Some(sha256_hex(&code));
     let mut params = vec![("code", code.as_str())];
     let state_val = pending.state.clone();
@@ -653,26 +673,33 @@ fn append_query(base: &str, params: &[(&str, &str)]) -> String {
 }
 
 fn html_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#39;")
 }
 
-fn html_response(status: StatusCode, body: String) -> Response {
-    let mut resp = (status, Html(body)).into_response();
-    resp.headers_mut().insert(
-        header::HeaderName::from_static("content-security-policy"),
-        HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'; form-action 'self'"),
-    );
+fn authorize_page(
+    status: StatusCode,
+    pending: &PendingAuth,
+    cfg: &BotsConfig,
+    selected_bot: Option<&str>,
+    error_msg: Option<&str>,
+) -> Response {
+    let Ok(redirect) = Url::parse(&pending.redirect_uri) else {
+        return text_error(StatusCode::BAD_REQUEST, "invalid redirect_uri");
+    };
+    let origin = redirect.origin().ascii_serialization();
+    let policy = format!("default-src 'none'; style-src 'unsafe-inline'; form-action 'self' {origin}");
+    let Ok(policy) = HeaderValue::from_str(&policy) else {
+        return text_error(StatusCode::BAD_REQUEST, "invalid redirect_uri");
+    };
+    let html = render_authorize_html(pending, &origin, cfg, selected_bot, error_msg);
+    let mut resp = (status, Html(html)).into_response();
+    resp.headers_mut().insert(header::CONTENT_SECURITY_POLICY, policy);
     resp
 }
 
 fn render_authorize_html(
-    auth_id: &str,
-    client_label: &str,
-    scope: &str,
+    pending: &PendingAuth,
+    redirect_origin: &str,
     cfg: &BotsConfig,
     selected_bot: Option<&str>,
     error_msg: Option<&str>,
@@ -689,30 +716,36 @@ fn render_authorize_html(
         ));
     }
     let err = error_msg
-        .map(|e| format!("<p style=\"color:#b91c1c;background:#fee2e2;padding:10px;border-radius:6px\">{}</p>", html_escape(e)))
+        .map(|e| {
+            format!(
+                "<p style=\"color:#b91c1c;background:#fee2e2;padding:10px;border-radius:6px\">{}</p>",
+                html_escape(e)
+            )
+        })
         .unwrap_or_default();
     format!(
         "<!doctype html><html><head><meta charset=\"utf-8\"><title>Approve Gray Bot Access</title></head>\
          <body style=\"font-family:system-ui,sans-serif;max-width:520px;margin:48px auto;padding:0 16px;color:#111\">\
          <h2>Approve connection to Gray</h2>\
-         <p>Client <strong>{}</strong> requests scoped bot access (<code>{}</code>).</p>\
+         <p>Client <strong>{}</strong> requests scoped bot access (<code>{}</code>). It chose that name itself; approving sends you back to <strong>{}</strong>.</p>\
          <p>This bot will only be able to leave messages and read replies in its own Gray conversation.</p>\
          {err}\
          <form method=\"post\" action=\"/oauth/authorize\">\
          <input type=\"hidden\" name=\"auth_id\" value=\"{}\">\
          <label style=\"display:block;margin:12px 0 4px\">Bot conversation</label>\
          <select name=\"bot\" style=\"width:100%;padding:8px\">{options}</select>\
-         <label style=\"display:block;margin:12px 0 4px\">Pairing code (from <code>gray bots add</code>)</label>\
+         <label style=\"display:block;margin:12px 0 4px\">Pairing code (from <code>gray bots pair</code>; works once)</label>\
          <input type=\"password\" name=\"pairing_code\" placeholder=\"pair_...\" style=\"width:100%;padding:8px;box-sizing:border-box\">\
          <p style=\"font-size:13px;color:#555\">Or approve locally on your computer with <code>gray bots approve-auth {}</code> or the Desktop Bots page, then click Approve without a code.</p>\
          <div style=\"margin-top:16px;display:flex;gap:8px\">\
          <button type=\"submit\" name=\"decision\" value=\"approve\" style=\"padding:10px 16px;background:#111;color:#fff;border:0;border-radius:6px;cursor:pointer\">Approve</button>\
          <button type=\"submit\" name=\"decision\" value=\"deny\" style=\"padding:10px 16px;background:#e5e7eb;color:#111;border:0;border-radius:6px;cursor:pointer\">Deny</button>\
          </div></form></body></html>",
-        html_escape(client_label),
-        html_escape(scope),
-        html_escape(auth_id),
-        html_escape(auth_id),
+        html_escape(&visible_text(pending.client_name.as_deref().unwrap_or(&pending.client_id))),
+        html_escape(&visible_text(&pending.scope)),
+        html_escape(redirect_origin),
+        html_escape(&pending.id),
+        html_escape(&pending.id),
     )
 }
 
@@ -737,11 +770,7 @@ fn extract_basic_client(headers: &HeaderMap) -> Option<(String, String)> {
     Some((id.to_string(), sec.to_string()))
 }
 
-async fn oauth_token(
-    State(st): State<Arc<ServerState>>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
+async fn oauth_token(State(st): State<Arc<ServerState>>, headers: HeaderMap, body: Bytes) -> Response {
     let cfg = load_config(&st.home).unwrap_or_default();
     if let Err(r) = st.validate_host_and_origin(&cfg, &headers) {
         return r;
@@ -749,7 +778,7 @@ async fn oauth_token(
     if body.len() > MAX_BODY_BYTES {
         return text_error(StatusCode::PAYLOAD_TOO_LARGE, "request body exceeds 64 KiB limit");
     }
-    if !st.limiter.check(&st.client_bucket_key(&headers, "oauth"), OAUTH_RATE_LIMIT) {
+    if !st.allow_unauthenticated(&headers, &TOKEN_LIMITS) {
         return rate_limited();
     }
     let mut params: TokenParams = match serde_json::from_slice(&body) {
@@ -940,12 +969,16 @@ async fn mcp_get(State(st): State<Arc<ServerState>>, headers: HeaderMap) -> Resp
     }
     let origin = st.public_origin(&cfg, &headers);
     let Some(tok) = extract_bearer(&headers) else {
-        return unauthorized_mcp(&origin);
+        return st.refuse_unauthorized(&headers, &origin);
     };
     if authenticate_bearer(&cfg, tok, now_secs()).is_none() {
-        return unauthorized_mcp(&origin);
+        return st.refuse_unauthorized(&headers, &origin);
     }
-    (StatusCode::METHOD_NOT_ALLOWED, Json(json!({"error": "GET SSE stream not supported; use POST /mcp and MCP Events"}))).into_response()
+    (
+        StatusCode::METHOD_NOT_ALLOWED,
+        Json(json!({"error": "GET SSE stream not supported; use POST /mcp and MCP Events"})),
+    )
+        .into_response()
 }
 
 async fn mcp_delete(State(st): State<Arc<ServerState>>, headers: HeaderMap) -> Response {
@@ -955,10 +988,10 @@ async fn mcp_delete(State(st): State<Arc<ServerState>>, headers: HeaderMap) -> R
     }
     let origin = st.public_origin(&cfg, &headers);
     let Some(tok) = extract_bearer(&headers) else {
-        return unauthorized_mcp(&origin);
+        return st.refuse_unauthorized(&headers, &origin);
     };
     if authenticate_bearer(&cfg, tok, now_secs()).is_none() {
-        return unauthorized_mcp(&origin);
+        return st.refuse_unauthorized(&headers, &origin);
     }
     StatusCode::NO_CONTENT.into_response()
 }
@@ -1022,10 +1055,13 @@ async fn handle_mcp_post(
         return text_error(StatusCode::PAYLOAD_TOO_LARGE, "request body exceeds 64 KiB limit");
     }
     if query_has_forbidden_secret(uri) {
-        return text_error(StatusCode::BAD_REQUEST, "credentials in URL query parameters are not allowed; use Authorization header");
-    }
-    if !st.limiter.check(&st.client_bucket_key(headers, "mcp"), MCP_RATE_LIMIT) {
-        return rate_limited();
+        if !st.allow_unauthenticated(headers, &MCP_LIMITS) {
+            return rate_limited();
+        }
+        return text_error(
+            StatusCode::BAD_REQUEST,
+            "credentials in URL query parameters are not allowed; use Authorization header",
+        );
     }
     let origin = st.public_origin(&cfg, headers);
     let bearer = headers
@@ -1035,18 +1071,18 @@ async fn handle_mcp_post(
         .map(str::trim)
         .filter(|s| !s.is_empty());
     let Some(raw_token) = bearer else {
-        return unauthorized_mcp(&origin);
+        return st.refuse_unauthorized(headers, &origin);
     };
     let now = now_secs();
     let Some((bot_name, _kind)) = authenticate_bearer(&cfg, raw_token, now) else {
-        return unauthorized_mcp(&origin);
+        return st.refuse_unauthorized(headers, &origin);
     };
     if let Some(expected) = path_bot.as_deref()
         && !ct_eq_str(expected, &bot_name)
     {
         return text_error(StatusCode::FORBIDDEN, "token does not match bot path");
     }
-    if !st.limiter.check(&format!("bot:{bot_name}"), MCP_RATE_LIMIT) {
+    if !st.limiter.check(&[(format!("bot:{bot_name}"), BOT_RATE_LIMIT)]) {
         return rate_limited();
     }
     let Some(bot) = cfg.bots.get(&bot_name).cloned() else {
@@ -1129,7 +1165,7 @@ fn handle_initialize(params: &Value, bot: &BotRecord) -> Result<Value, (i64, Str
             "version": env!("CARGO_PKG_VERSION"),
         },
         "instructions": format!(
-            "Connected to Gray as '{}' in your own isolated conversation. Use bot_send_message to leave a message for Gray and bot_read_replies to read replies in this conversation only. Requests wait for owner approval on the laptop unless auto-approve is enabled. You cannot view other chats, run commands, or modify files directly.",
+            "Connected to Gray as '{}' in your own isolated conversation. Use bot_send_message to leave a message for Gray and bot_read_replies to read replies in this conversation only. Every request waits for owner approval on the laptop. You cannot view other chats, run commands, or modify files directly.",
             bot.display_name
         ),
     }))
@@ -1141,7 +1177,7 @@ fn handle_tools_list(bot: &BotRecord) -> Value {
             {
                 "name": "bot_send_message",
                 "description": format!(
-                    "Leave a message for Gray in your dedicated '{}' conversation. By default the owner approves the request on their computer before Gray acts on it.",
+                    "Leave a message for Gray in your dedicated '{}' conversation. The owner approves each request on their computer before Gray acts on it.",
                     bot.display_name
                 ),
                 "inputSchema": {
@@ -1224,75 +1260,34 @@ async fn handle_tools_call(
             }
             let req_id = random_token("req_", 8).map_err(|e| (-32603, e.to_string(), None))?;
             let now = now_secs();
-            if !bot.auto_approve {
-                let item = BotRequest {
-                    id: req_id.clone(),
-                    bot: bot.name.clone(),
-                    text: message.to_string(),
-                    status: RequestStatus::Pending,
-                    created_at: now,
-                    updated_at: now,
-                    reply: None,
-                    error: None,
-                };
-                {
-                    let _guard = st.state_lock.lock().await;
-                    let mut q = load_queue(&st.home).unwrap_or_default();
-                    q.requests.push(item);
-                    save_queue(&st.home, &q).map_err(|e| (-32603, e.to_string(), None))?;
-                }
-                let text = format!(
-                    "Message queued for owner approval on this computer (request_id: {req_id}). Check back with bot_read_replies once approved."
-                );
-                return Ok(json!({
-                    "content": [{"type": "text", "text": text}],
-                    "structuredContent": {
-                        "status": "pending_approval",
-                        "request_id": req_id,
-                        "bot": bot.name,
-                    },
-                    "isError": false
-                }));
-            }
-
-            let _bot_guard = st.bot_lock(&bot.name).lock_owned().await;
-            let _ = ensure_bot_session(&st.home, &bot.session_id, &bot.display_name);
-            let outcome = run_bot_turn(&st.home, bot, message).await;
-            let (status, reply_opt, err_opt) = match &outcome {
-                Ok(text) => (RequestStatus::Done, Some(text.clone()), None),
-                Err(e) => (RequestStatus::Failed, None, Some(e.to_string())),
+            let item = BotRequest {
+                id: req_id.clone(),
+                bot: bot.name.clone(),
+                text: message.to_string(),
+                status: RequestStatus::Pending,
+                created_at: now,
+                updated_at: now,
+                reply: None,
+                error: None,
             };
             {
                 let _guard = st.state_lock.lock().await;
                 let mut q = load_queue(&st.home).unwrap_or_default();
-                q.requests.push(BotRequest {
-                    id: req_id.clone(),
-                    bot: bot.name.clone(),
-                    text: message.to_string(),
-                    status,
-                    created_at: now,
-                    updated_at: now_secs(),
-                    reply: reply_opt.clone(),
-                    error: err_opt.clone(),
-                });
-                let _ = save_queue(&st.home, &q);
+                q.requests.push(item);
+                save_queue(&st.home, &q).map_err(|e| (-32603, e.to_string(), None))?;
             }
-            match outcome {
-                Ok(reply) => {
-                    let _ = push_reply_to_bot(&st.home, bot, &reply).await;
-                    Ok(json!({
-                        "content": [{"type": "text", "text": reply}],
-                        "structuredContent": {
-                            "status": "done",
-                            "request_id": req_id,
-                            "bot": bot.name,
-                            "reply": reply,
-                        },
-                        "isError": false
-                    }))
-                }
-                Err(e) => Ok(tool_error(&format!("Gray turn failed: {e}"))),
-            }
+            let text = format!(
+                "Message queued for owner approval on this computer (request_id: {req_id}). Check back with bot_read_replies once approved."
+            );
+            Ok(json!({
+                "content": [{"type": "text", "text": text}],
+                "structuredContent": {
+                    "status": "pending_approval",
+                    "request_id": req_id,
+                    "bot": bot.name,
+                },
+                "isError": false
+            }))
         }
         "bot_read_replies" => {
             if obj.keys().any(|k| k != "limit") {
@@ -1348,7 +1343,11 @@ async fn handle_tools_call(
                 "isError": false
             }))
         }
-        other => Err((-32602, format!("unknown tool '{other}'; only bot_send_message and bot_read_replies are exposed"), None)),
+        other => Err((
+            -32602,
+            format!("unknown tool '{other}'; only bot_send_message and bot_read_replies are exposed"),
+            None,
+        )),
     }
 }
 
@@ -1435,9 +1434,8 @@ async fn handle_events_subscribe(
         subs.items.insert(sub_id.clone(), sub);
         save_subscriptions(&st.home, &subs).map_err(|e| (-32603, e.to_string(), None))?;
     }
-    let refresh_before = DateTime::<Utc>::from_timestamp(expires_at as i64, 0)
-        .map(|dt| dt.to_rfc3339())
-        .unwrap_or_default();
+    let refresh_before =
+        DateTime::<Utc>::from_timestamp(expires_at as i64, 0).map(|dt| dt.to_rfc3339()).unwrap_or_default();
     Ok(json!({
         "id": sub_id,
         "refreshBefore": refresh_before,

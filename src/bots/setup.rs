@@ -2,7 +2,7 @@ use std::process::Command;
 
 use serde_json::Value;
 
-use crate::bots::store::{BotKind, BotRecord, BotsConfig};
+use crate::bots::store::{BotKind, BotRecord, BotsConfig, PAIRING_TTL_SECS};
 
 pub fn detect_tailscale_host() -> Option<String> {
     let out = Command::new("tailscale").args(["status", "--json"]).output().ok()?;
@@ -25,10 +25,7 @@ pub fn effective_public_url(cfg: &BotsConfig) -> (String, bool) {
 }
 
 pub fn tunnel_commands(port: u16) -> (String, String) {
-    (
-        format!("tailscale funnel --bg {port}"),
-        format!("cloudflared tunnel --url http://127.0.0.1:{port}"),
-    )
+    (format!("tailscale funnel --bg {port}"), format!("cloudflared tunnel --url http://127.0.0.1:{port}"))
 }
 
 pub fn format_add_instructions(
@@ -44,14 +41,7 @@ pub fn format_add_instructions(
     let mut out = String::new();
     out.push_str(&format!("Added bot '{}' ({})\n", bot.name, bot.display_name));
     out.push_str(&format!("Gray chat: {} (session id: {})\n", bot.display_name, bot.session_id));
-    out.push_str(&format!(
-        "Approval policy: {}\n\n",
-        if bot.auto_approve {
-            "auto-approve enabled (Gray acts immediately)"
-        } else {
-            "manual approval required on this computer (safe default)"
-        }
-    ));
+    out.push_str("Approval: every message from this bot waits for your approval on this computer.\n\n");
 
     out.push_str("1. Start the local MCP server (binds 127.0.0.1 only):\n");
     out.push_str(&format!("   gray bots serve --port {}\n\n", cfg.port));
@@ -64,11 +54,18 @@ pub fn format_add_instructions(
     }
     out.push('\n');
 
-    out.push_str("3. Save these one-time credentials now (stored hashed on disk, not shown again):\n");
+    out.push_str("3. Save these credentials now (stored hashed on disk, not shown again):\n");
     out.push_str(&format!("   OAuth pairing code:  {raw_pairing_code}\n"));
+    out.push_str(&format!(
+        "                        (works once, expires in {} minutes; `gray bots pair {}` prints a fresh one)\n",
+        PAIRING_TTL_SECS / 60,
+        bot.name
+    ));
     match bot.kind {
         BotKind::Dots => {
-            out.push_str(&format!("   Static Bearer token: {raw_token} (for local CLI/SDK testing; ChatGPT custom MCP uses OAuth)\n"));
+            out.push_str(&format!(
+                "   Static Bearer token: {raw_token} (for local CLI/SDK testing; ChatGPT custom MCP uses OAuth)\n"
+            ));
         }
         _ => {
             out.push_str(&format!("   Bearer token:        {raw_token}\n"));
@@ -95,19 +92,19 @@ pub fn format_setup_instructions(cfg: &BotsConfig, bot: &BotRecord) -> String {
     out.push_str(&vendor_steps(bot, &mcp_url, None, None));
     out.push_str("\nCredentials are stored hashed and cannot be printed again. Run `gray bots rotate ");
     out.push_str(&bot.name);
-    out.push_str("` to issue a new token and pairing code.\n");
+    out.push_str("` to issue a new token, or `gray bots pair ");
+    out.push_str(&bot.name);
+    out.push_str("` for a fresh pairing code.\n");
     out
 }
 
-fn vendor_steps(
-    bot: &BotRecord,
-    mcp_url: &str,
-    raw_token: Option<&str>,
-    raw_pairing_code: Option<&str>,
-) -> String {
-    let pairing_hint = raw_pairing_code
-        .map(|c| format!("enter pairing code `{c}`"))
-        .unwrap_or_else(|| "enter your pairing code or approve locally via `gray bots approvals` / Bots page".into());
+fn vendor_steps(bot: &BotRecord, mcp_url: &str, raw_token: Option<&str>, raw_pairing_code: Option<&str>) -> String {
+    let pairing_hint = raw_pairing_code.map(|c| format!("enter pairing code `{c}`")).unwrap_or_else(|| {
+        format!(
+            "enter a pairing code from `gray bots pair {}` or approve locally via `gray bots approvals` / Bots page",
+            bot.name
+        )
+    });
     let bearer_hint = raw_token
         .map(|t| format!("Authorization: Bearer {t}"))
         .unwrap_or_else(|| "Authorization: Bearer <your saved token>".into());
