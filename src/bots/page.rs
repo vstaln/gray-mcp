@@ -14,7 +14,7 @@ use crate::bots::service;
 use crate::bots::setup::{effective_public_url, format_add_instructions, format_setup_instructions, tunnel_commands};
 use crate::bots::store::{
     BotRecord, PAIRING_TTL_SECS, RequestStatus, add_bot, bots_dir, load_config, load_oauth, load_queue,
-    load_subscriptions, new_pairing_code, now_secs, remove_bot, rotate_bot, save_config, validate_bot_name,
+    load_subscriptions, new_pairing_code, now_secs, remove_bot, rotate_bot, update_config, validate_bot_name,
     visible_text, write_private,
 };
 
@@ -129,18 +129,21 @@ pub async fn run(home: &Path, args: &[String]) -> anyhow::Result<()> {
         }
         "set-url" => {
             let raw = args[1..].join(" ").trim().to_string();
-            let mut cfg = load_config(home)?;
             if raw.is_empty() || raw.eq_ignore_ascii_case("clear") {
-                cfg.public_url = None;
-                save_config(home, &cfg)?;
+                update_config(home, |cfg| {
+                    cfg.public_url = None;
+                    Ok(())
+                })?;
                 save_ui_note(home, "Cleared custom public HTTPS URL.");
             } else {
                 let parsed = Url::parse(&raw)?;
                 ensure!(parsed.scheme() == "https", "URL must start with https://");
                 ensure!(parsed.host_str().is_some(), "URL must include a hostname");
                 let clean = raw.trim_end_matches('/').to_string();
-                cfg.public_url = Some(clean.clone());
-                save_config(home, &cfg)?;
+                update_config(home, |cfg| {
+                    cfg.public_url = Some(clean.clone());
+                    Ok(())
+                })?;
                 save_ui_note(home, &format!("Saved public HTTPS URL {clean}."));
             }
         }

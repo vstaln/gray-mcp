@@ -9,8 +9,7 @@ use crate::bots::presets::{self, Place, Preset};
 use crate::bots::service;
 use crate::bots::setup::effective_public_url;
 use crate::bots::store::{
-    add_bot, bots_dir, load_config, lock, now_secs, random_hex, rotate_bot, save_config, validate_bot_name,
-    write_private,
+    add_bot, bots_dir, load_config, now_secs, random_hex, rotate_bot, update_config, validate_bot_name, write_private,
 };
 
 const TIME_LIMIT: Duration = Duration::from_secs(18);
@@ -52,7 +51,17 @@ pub fn connect(home: &Path, raw_name: &str) -> anyhow::Result<String> {
         service::start(home)?;
     }
     if connected {
-        return Ok(format!("{title} is already connected."));
+        let unwoken = load_config(home)?.bots.get(&name).is_some_and(|b| b.webhook_url.is_none());
+        if preset.connect_wake.is_empty() || !unwoken {
+            return Ok(format!("{title} is already connected."));
+        }
+        return Ok(if set_up_wake(home, &preset, &name, "", deadline)? {
+            format!("{title} was already connected, and Gray can now wake it.")
+        } else {
+            format!(
+                "{title} is already connected, but waking it still could not be set up; its setup steps say how to turn that on."
+            )
+        });
     }
 
     if preset.place == Place::Online {
@@ -68,24 +77,16 @@ pub fn connect(home: &Path, raw_name: &str) -> anyhow::Result<String> {
         Some(t) => t,
         None => rotate_bot(home, &name)?.raw_token,
     };
-    let secret = random_hex(32)?;
     let url = format!("http://127.0.0.1:{}/mcp", cfg.port);
-    let mut wake_url = String::new();
-    let fill = |text: &str, wake_url: &str| {
-        text.replace("{url}", &url)
-            .replace("{token}", &token)
-            .replace("{name}", &name)
-            .replace("{secret}", &secret)
-            .replace("{wake_url}", wake_url)
-    };
-    let filled = |argv: &[String], wake_url: &str| argv.iter().map(|a| fill(a, wake_url)).collect::<Vec<_>>();
+    let fill = |text: &str| text.replace("{url}", &url).replace("{token}", &token).replace("{name}", &name);
+    let filled = |argv: &[String]| argv.iter().map(|a| fill(a)).collect::<Vec<_>>();
 
     for argv in &preset.before {
-        let _ = run(home, &filled(argv, ""), "", deadline);
+        let _ = run(home, &filled(argv), "", deadline);
     }
     for (i, argv) in preset.connect.iter().enumerate() {
-        let input = preset.input.get(i).map_or_else(String::new, |t| fill(t, ""));
-        run(home, &filled(argv, ""), &input, deadline)
+        let input = preset.input.get(i).map_or_else(String::new, |t| fill(t));
+        run(home, &filled(argv), &input, deadline)
             .map_err(|why| anyhow!("Connecting {title} failed at {}, which {why}.", step_name(argv)))?;
     }
     if preset.calls_in {
@@ -96,32 +97,11 @@ pub fn connect(home: &Path, raw_name: &str) -> anyhow::Result<String> {
         );
     }
 
-    let mut wake_note = "";
-    for argv in &preset.connect_wake {
-        match run(home, &filled(argv, &wake_url), "", deadline) {
-            Ok(out) => {
-                if let Some(found) = out.lines().find_map(|l| l.trim().strip_prefix("URL:")) {
-                    wake_url = found.trim().to_string();
-                }
-            }
-            Err(_) => {
-                wake_url.clear();
-                wake_note = " Gray cannot wake it yet; its setup steps say how to turn that on.";
-                break;
-            }
-        }
-    }
-    if !wake_url.is_empty() {
-        let _guard = lock(home, "bots")?;
-        let mut cfg = load_config(home)?;
-        if let Some(bot) = cfg.bots.get_mut(&name) {
-            bot.webhook_url = Some(wake_url);
-            if preset.connect_wake.iter().flatten().any(|a| a.contains("{secret}")) {
-                bot.webhook_secret = Some(secret);
-            }
-            save_config(home, &cfg)?;
-        }
-    }
+    let wake_note = if preset.connect_wake.is_empty() || set_up_wake(home, &preset, &name, &token, deadline)? {
+        ""
+    } else {
+        " Gray cannot wake it yet; its setup steps say how to turn that on."
+    };
 
     let seen = load_config(home)?.bots.get(&name).is_some_and(|b| b.last_seen_at.is_some());
     Ok(if seen {
@@ -129,6 +109,44 @@ pub fn connect(home: &Path, raw_name: &str) -> anyhow::Result<String> {
     } else {
         format!("Gray added itself to {title}, which will show as connected when it first calls in.{wake_note}")
     })
+}
+
+fn set_up_wake(home: &Path, preset: &Preset, name: &str, token: &str, deadline: Instant) -> anyhow::Result<bool> {
+    let secret = random_hex(32)?;
+    let url = format!("http://127.0.0.1:{}/mcp", load_config(home)?.port);
+    let mut wake_url = String::new();
+    for argv in &preset.connect_wake {
+        let filled: Vec<String> = argv
+            .iter()
+            .map(|a| {
+                a.replace("{url}", &url)
+                    .replace("{token}", token)
+                    .replace("{name}", name)
+                    .replace("{secret}", &secret)
+                    .replace("{wake_url}", &wake_url)
+            })
+            .collect();
+        let Ok(out) = run(home, &filled, "", deadline) else {
+            return Ok(false);
+        };
+        if let Some(found) = out.lines().find_map(|l| l.trim().strip_prefix("URL:")) {
+            wake_url = found.trim().to_string();
+        }
+    }
+    if wake_url.is_empty() {
+        return Ok(false);
+    }
+    let signed = preset.connect_wake.iter().flatten().any(|a| a.contains("{secret}"));
+    update_config(home, |cfg| {
+        if let Some(bot) = cfg.bots.get_mut(name) {
+            bot.webhook_url = Some(wake_url);
+            if signed {
+                bot.webhook_secret = Some(secret);
+            }
+        }
+        Ok(())
+    })?;
+    Ok(true)
 }
 
 fn step_name(argv: &[String]) -> String {

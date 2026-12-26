@@ -24,10 +24,10 @@ use crate::bots::deliver::{
 };
 use crate::bots::setup::detect_tailscale_host;
 use crate::bots::store::{
-    BotRecord, BotRequest, BotsConfig, EventSubscription, OAuthClient, OAuthTokenRecord, PendingAuth, RequestStatus,
-    authenticate_bearer, canonical_json, consume_pairing_code, ct_eq_str, decode_whsec, load_config, load_oauth,
-    load_queue, load_subscriptions, now_secs, random_token, read_bot_transcript, save_config, save_oauth,
-    save_subscriptions, sha256_b64url, sha256_hex, update_queue, visible_text,
+    BotRecord, BotRequest, BotsConfig, EventSubscription, OAuthClient, OAuthState, OAuthTokenRecord, PendingAuth,
+    RequestStatus, authenticate_bearer, canonical_json, consume_pairing_code, ct_eq_str, decode_whsec, load_config,
+    load_oauth, load_queue, now_secs, random_token, read_bot_transcript, sha256_b64url, sha256_hex, update_config,
+    update_oauth, update_queue, update_subscriptions, visible_text,
 };
 
 pub const MAX_BODY_BYTES: usize = 64 * 1024;
@@ -89,7 +89,6 @@ struct ServerState {
     public_url_override: Option<String>,
     tailscale_host: Option<String>,
     limiter: RateLimiter,
-    state_lock: tokio::sync::Mutex<()>,
     notified: Mutex<HashMap<String, Instant>>,
 }
 
@@ -247,7 +246,6 @@ pub async fn serve(home: PathBuf, port: u16, public_url: Option<String>) -> anyh
         public_url_override: public_url.map(|u| u.trim().trim_end_matches('/').to_string()),
         tailscale_host: detect_tailscale_host(),
         limiter: RateLimiter::new(),
-        state_lock: tokio::sync::Mutex::new(()),
         notified: Mutex::new(HashMap::new()),
     });
 
@@ -394,15 +392,10 @@ async fn oauth_register(State(st): State<Arc<ServerState>>, headers: HeaderMap, 
         token_endpoint_auth_method: auth_method.clone(),
         created_at: now_secs(),
     };
-    {
-        let _guard = st.state_lock.lock().await;
-        let mut oauth = load_oauth(&st.home).unwrap_or_default();
-        if !oauth.add_client(&cfg, client) {
-            return text_error(StatusCode::SERVICE_UNAVAILABLE, "too many registered clients");
-        }
-        if let Err(e) = save_oauth(&st.home, &oauth) {
-            return text_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
-        }
+    match update_oauth(&st.home, |oauth| Ok(oauth.add_client(&cfg, client))) {
+        Ok(true) => {}
+        Ok(false) => return text_error(StatusCode::SERVICE_UNAVAILABLE, "too many registered clients"),
+        Err(e) => return text_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
     let mut out = json!({
         "client_id": client_id,
@@ -450,7 +443,7 @@ fn is_valid_redirect_uri(raw: &str) -> bool {
 
 async fn resolve_oauth_client(
     cfg: &BotsConfig,
-    oauth: &crate::bots::store::OAuthState,
+    oauth: &OAuthState,
     client_id: &str,
     redirect_uri: &str,
 ) -> anyhow::Result<(Option<String>, Option<String>)> {
@@ -583,15 +576,10 @@ async fn oauth_authorize_get(
     let page = authorize_page(StatusCode::OK, &pending, &cfg, pending.bot_hint.as_deref(), None);
     let waiting = pending.bot_hint.as_ref().and_then(|name| cfg.bots.get(name));
     let notice = waiting.map_or_else(|| "A bot".to_string(), |b| b.display_name.clone());
-    {
-        let _guard = st.state_lock.lock().await;
-        let mut oauth = load_oauth(&st.home).unwrap_or_default();
-        if !oauth.add_pending(pending) {
-            return text_error(StatusCode::SERVICE_UNAVAILABLE, "too many pending authorizations");
-        }
-        if let Err(e) = save_oauth(&st.home, &oauth) {
-            return text_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
-        }
+    match update_oauth(&st.home, |oauth| Ok(oauth.add_pending(pending))) {
+        Ok(true) => {}
+        Ok(false) => return text_error(StatusCode::SERVICE_UNAVAILABLE, "too many pending authorizations"),
+        Err(e) => return text_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
     st.tell_owner(&format!("sign-in {notice}"), format!("{notice} is waiting for you to approve its sign-in to Gray."));
     page
@@ -619,10 +607,12 @@ async fn oauth_authorize_post(
     if !st.allow_unauthenticated(&headers, &APPROVE_LIMITS) {
         return rate_limited();
     }
+    update_config(&st.home, |cfg| update_oauth(&st.home, |oauth| Ok(decide_authorization(form, cfg, oauth))))
+        .unwrap_or_else(|e| text_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))
+}
+
+fn decide_authorization(form: AuthorizeForm, cfg: &mut BotsConfig, oauth: &mut OAuthState) -> Response {
     let now = now_secs();
-    let _guard = st.state_lock.lock().await;
-    let mut cfg = load_config(&st.home).unwrap_or_default();
-    let mut oauth = load_oauth(&st.home).unwrap_or_default();
     let Some(pending) = oauth.pending.get_mut(&form.auth_id) else {
         return text_error(StatusCode::BAD_REQUEST, "authorization request expired or unknown");
     };
@@ -636,23 +626,17 @@ async fn oauth_authorize_post(
             &pending.redirect_uri,
             &[("error", "access_denied"), ("state", pending.state.as_deref().unwrap_or(""))],
         );
-        let _ = save_oauth(&st.home, &oauth);
         return Redirect::to(&redir).into_response();
     }
     let target_bot_name = pending.approved_bot.clone().unwrap_or_else(|| form.bot.clone());
     let Some(bot) = cfg.bots.get_mut(&target_bot_name) else {
         return text_error(StatusCode::BAD_REQUEST, "selected bot does not exist");
     };
-    if pending.approved_bot.is_none() {
-        if !consume_pairing_code(bot, &form.pairing_code, now) {
-            let why = format!(
-                "That pairing code is wrong, already used or expired. Run `gray bots pair {target_bot_name}` for a fresh one, or approve locally with `gray bots approve-auth` or the Bots desktop page."
-            );
-            return authorize_page(StatusCode::UNAUTHORIZED, pending, &cfg, Some(&target_bot_name), Some(&why));
-        }
-        if let Err(e) = save_config(&st.home, &cfg) {
-            return text_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
-        }
+    if pending.approved_bot.is_none() && !consume_pairing_code(bot, &form.pairing_code, now) {
+        let why = format!(
+            "That pairing code is wrong, already used or expired. Run `gray bots pair {target_bot_name}` for a fresh one, or approve locally with `gray bots approve-auth` or the Bots desktop page."
+        );
+        return authorize_page(StatusCode::UNAUTHORIZED, pending, cfg, Some(&target_bot_name), Some(&why));
     }
     let Ok(code) = random_token("ac_", 24) else {
         return text_error(StatusCode::INTERNAL_SERVER_ERROR, "random error");
@@ -665,9 +649,6 @@ async fn oauth_authorize_post(
         params.push(("state", s));
     }
     let redir = append_query(&pending.redirect_uri, &params);
-    if let Err(e) = save_oauth(&st.home, &oauth) {
-        return text_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
-    }
     Redirect::to(&redir).into_response()
 }
 
@@ -812,11 +793,12 @@ async fn oauth_token(State(st): State<Arc<ServerState>>, headers: HeaderMap, bod
             params.client_secret = Some(basic_sec);
         }
     }
-    let now = now_secs();
-    let _guard = st.state_lock.lock().await;
-    let mut cfg = load_config(&st.home).unwrap_or_default();
-    let mut oauth = load_oauth(&st.home).unwrap_or_default();
+    update_config(&st.home, |cfg| update_oauth(&st.home, |oauth| Ok(issue_token(params, cfg, oauth))))
+        .unwrap_or_else(|e| oauth_error("server_error", &e.to_string()))
+}
 
+fn issue_token(params: TokenParams, cfg: &mut BotsConfig, oauth: &mut OAuthState) -> Response {
+    let now = now_secs();
     match params.grant_type.as_deref() {
         Some("authorization_code") => {
             let Some(code) = params.code.as_deref().filter(|s| !s.is_empty()) else {
@@ -879,7 +861,6 @@ async fn oauth_token(State(st): State<Arc<ServerState>>, headers: HeaderMap, bod
             let resource = params.resource.or_else(|| pending.resource.clone());
             let client_id = pending.client_id.clone();
             pending.used = true;
-            let _ = save_oauth(&st.home, &oauth);
 
             let Some(bot) = cfg.bots.get_mut(&bot_name) else {
                 return oauth_error("invalid_grant", "bot no longer exists");
@@ -904,9 +885,6 @@ async fn oauth_token(State(st): State<Arc<ServerState>>, headers: HeaderMap, bod
                 expires_at: now + ACCESS_TOKEN_TTL,
                 created_at: now,
             });
-            if let Err(e) = save_config(&st.home, &cfg) {
-                return oauth_error("server_error", &e.to_string());
-            }
             Json(json!({
                 "access_token": access,
                 "token_type": "Bearer",
@@ -949,9 +927,6 @@ async fn oauth_token(State(st): State<Arc<ServerState>>, headers: HeaderMap, bod
                 tok.expires_at = now + ACCESS_TOKEN_TTL;
                 tok.scope.clone()
             };
-            if let Err(e) = save_config(&st.home, &cfg) {
-                return oauth_error("server_error", &e.to_string());
-            }
             Json(json!({
                 "access_token": new_access,
                 "token_type": "Bearer",
@@ -1105,13 +1080,12 @@ async fn handle_mcp_post(
         return unauthorized_mcp(&origin);
     };
     if bot.last_seen_at.is_none_or(|prev| now.saturating_sub(prev) >= 30) {
-        let _guard = st.state_lock.lock().await;
-        if let Ok(mut fresh) = load_config(&st.home)
-            && let Some(b) = fresh.bots.get_mut(&bot_name)
-        {
-            b.last_seen_at = Some(now);
-            let _ = save_config(&st.home, &fresh);
-        }
+        let _ = update_config(&st.home, |fresh| {
+            if let Some(b) = fresh.bots.get_mut(&bot_name) {
+                b.last_seen_at = Some(now);
+            }
+            Ok(())
+        });
     }
 
     let Ok(req) = serde_json::from_slice::<Value>(&body) else {
@@ -1305,14 +1279,11 @@ async fn handle_tools_call(
                 reply: None,
                 error: None,
             };
-            {
-                let _guard = st.state_lock.lock().await;
-                update_queue(&st.home, |q| {
-                    q.requests.push(item);
-                    Ok(())
-                })
-                .map_err(|e| (-32603, e.to_string(), None))?;
-            }
+            update_queue(&st.home, |q| {
+                q.requests.push(item);
+                Ok(())
+            })
+            .map_err(|e| (-32603, e.to_string(), None))?;
             st.tell_owner(&bot.name, format!("{} has a message waiting for your approval in Gray.", bot.display_name));
             let text = format!(
                 "Message queued for owner approval on this computer (request_id: {req_id}). Check back with bot_read_replies once approved."
@@ -1493,12 +1464,11 @@ async fn handle_events_subscribe(
         expires_at,
         created_at: now,
     };
-    {
-        let _guard = st.state_lock.lock().await;
-        let mut subs = load_subscriptions(&st.home).unwrap_or_default();
+    update_subscriptions(&st.home, |subs| {
         subs.items.insert(sub_id.clone(), sub);
-        save_subscriptions(&st.home, &subs).map_err(|e| (-32603, e.to_string(), None))?;
-    }
+        Ok(())
+    })
+    .map_err(|e| (-32603, e.to_string(), None))?;
     let refresh_before =
         DateTime::<Utc>::from_timestamp(expires_at as i64, 0).map(|dt| dt.to_rfc3339()).unwrap_or_default();
     Ok(json!({
@@ -1518,15 +1488,13 @@ async fn handle_events_unsubscribe(
     if sub_id.is_empty() {
         return Err((-32602, "missing subscription id".into(), None));
     }
-    let _guard = st.state_lock.lock().await;
-    let mut subs = load_subscriptions(&st.home).unwrap_or_default();
-    let removed = match subs.items.get(sub_id) {
-        Some(existing) if existing.bot == bot.name => {
+    let removed = update_subscriptions(&st.home, |subs| {
+        let own = subs.items.get(sub_id).is_some_and(|existing| existing.bot == bot.name);
+        if own {
             subs.items.remove(sub_id);
-            save_subscriptions(&st.home, &subs).map_err(|e| (-32603, e.to_string(), None))?;
-            true
         }
-        _ => false,
-    };
+        Ok(own)
+    })
+    .map_err(|e| (-32603, e.to_string(), None))?;
     Ok(json!({"unsubscribed": removed}))
 }

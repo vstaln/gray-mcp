@@ -363,7 +363,7 @@ pub fn load_config(home: &Path) -> anyhow::Result<BotsConfig> {
     load_json(&bots_dir(home).join("bots.json"))
 }
 
-pub fn save_config(home: &Path, cfg: &BotsConfig) -> anyhow::Result<()> {
+fn save_config(home: &Path, cfg: &BotsConfig) -> anyhow::Result<()> {
     save_json(&bots_dir(home).join("bots.json"), cfg)
 }
 
@@ -371,7 +371,7 @@ pub fn load_queue(home: &Path) -> anyhow::Result<QueueState> {
     load_json(&bots_dir(home).join("queue.json"))
 }
 
-pub fn save_queue(home: &Path, state: &QueueState) -> anyhow::Result<()> {
+fn save_queue(home: &Path, state: &QueueState) -> anyhow::Result<()> {
     let mut trimmed = state.clone();
     if trimmed.requests.len() > MAX_QUEUE_ITEMS {
         let drop_n = trimmed.requests.len() - MAX_QUEUE_ITEMS;
@@ -397,11 +397,38 @@ pub fn update_queue<T>(home: &Path, change: impl FnOnce(&mut QueueState) -> anyh
     Ok(out)
 }
 
+pub fn update_config<T>(home: &Path, change: impl FnOnce(&mut BotsConfig) -> anyhow::Result<T>) -> anyhow::Result<T> {
+    let _lock = lock(home, "bots.json")?;
+    let mut cfg = load_config(home)?;
+    let out = change(&mut cfg)?;
+    save_config(home, &cfg)?;
+    Ok(out)
+}
+
+pub fn update_oauth<T>(home: &Path, change: impl FnOnce(&mut OAuthState) -> anyhow::Result<T>) -> anyhow::Result<T> {
+    let _lock = lock(home, "oauth.json")?;
+    let mut oauth = load_oauth(home)?;
+    let out = change(&mut oauth)?;
+    save_oauth(home, &oauth)?;
+    Ok(out)
+}
+
+pub fn update_subscriptions<T>(
+    home: &Path,
+    change: impl FnOnce(&mut SubscriptionsState) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let _lock = lock(home, "subscriptions.json")?;
+    let mut subs = load_subscriptions(home)?;
+    let out = change(&mut subs)?;
+    save_subscriptions(home, &subs)?;
+    Ok(out)
+}
+
 pub fn load_subscriptions(home: &Path) -> anyhow::Result<SubscriptionsState> {
     load_json(&bots_dir(home).join("subscriptions.json"))
 }
 
-pub fn save_subscriptions(home: &Path, state: &SubscriptionsState) -> anyhow::Result<()> {
+fn save_subscriptions(home: &Path, state: &SubscriptionsState) -> anyhow::Result<()> {
     save_json(&bots_dir(home).join("subscriptions.json"), state)
 }
 
@@ -409,7 +436,7 @@ pub fn load_oauth(home: &Path) -> anyhow::Result<OAuthState> {
     load_json(&bots_dir(home).join("oauth.json"))
 }
 
-pub fn save_oauth(home: &Path, state: &OAuthState) -> anyhow::Result<()> {
+fn save_oauth(home: &Path, state: &OAuthState) -> anyhow::Result<()> {
     save_json(&bots_dir(home).join("oauth.json"), state)
 }
 
@@ -422,95 +449,95 @@ pub struct CreatedBot {
 
 pub fn add_bot(home: &Path, raw_name: &str, kind_override: Option<&str>) -> anyhow::Result<CreatedBot> {
     let name = validate_bot_name(raw_name)?;
-    let mut cfg = load_config(home)?;
-    ensure!(!cfg.bots.contains_key(&name), "bot '{name}' already exists; remove or rotate it first");
-    let named = presets::find(home, &name);
-    let preset = match kind_override {
-        Some(id) => Some(presets::find(home, id).ok_or_else(|| {
-            let known: Vec<String> = presets::all(home).into_iter().map(|p| p.id).collect();
-            anyhow!("There is no kind called '{id}'. The known kinds are {}.", known.join(", "))
-        })?),
-        None => named.clone(),
-    };
-    let kind = preset.as_ref().map_or_else(|| presets::OTHER.to_string(), |p| p.id.clone());
-    let display_name = match &preset {
-        Some(p) if p.id != presets::OTHER && named.as_ref().is_some_and(|n| n.id == p.id) => p.name.clone(),
-        Some(p) if p.id != presets::OTHER => format!("{} ({name})", p.name),
-        _ => name.clone(),
-    };
-    let session_id = format!("bot-{name}-{}", random_hex(4)?);
-    let raw_token = random_token("gbot_", 32)?;
-    let raw_pairing_code = random_token("pair_", 12)?;
-    let oauth_client_id = format!("gray-bot-{name}-{}", random_hex(6)?);
-    let raw_client_secret = random_token("gbcs_", 24)?;
-    let record = BotRecord {
-        name: name.clone(),
-        kind,
-        display_name: display_name.clone(),
-        session_id: session_id.clone(),
-        token_hash: sha256_hex(&raw_token),
-        pairing_hash: sha256_hex(&raw_pairing_code),
-        pairing_expires_at: now_secs() + PAIRING_TTL_SECS,
-        oauth_client_id,
-        oauth_client_secret_hash: sha256_hex(&raw_client_secret),
-        oauth_tokens: Vec::new(),
-        webhook_url: None,
-        webhook_token: None,
-        webhook_secret: None,
-        created_at: now_secs(),
-        last_seen_at: None,
-    };
-    ensure_bot_session(home, &session_id, &display_name)?;
-    cfg.bots.insert(name, record.clone());
-    save_config(home, &cfg)?;
-    Ok(CreatedBot { record, raw_token, raw_pairing_code, raw_client_secret })
+    update_config(home, |cfg| {
+        ensure!(!cfg.bots.contains_key(&name), "bot '{name}' already exists; remove or rotate it first");
+        let named = presets::find(home, &name);
+        let preset = match kind_override {
+            Some(id) => Some(presets::find(home, id).ok_or_else(|| {
+                let known: Vec<String> = presets::all(home).into_iter().map(|p| p.id).collect();
+                anyhow!("There is no kind called '{id}'. The known kinds are {}.", known.join(", "))
+            })?),
+            None => named.clone(),
+        };
+        let kind = preset.as_ref().map_or_else(|| presets::OTHER.to_string(), |p| p.id.clone());
+        let display_name = match &preset {
+            Some(p) if p.id != presets::OTHER && named.as_ref().is_some_and(|n| n.id == p.id) => p.name.clone(),
+            Some(p) if p.id != presets::OTHER => format!("{} ({name})", p.name),
+            _ => name.clone(),
+        };
+        let session_id = format!("bot-{name}-{}", random_hex(4)?);
+        let raw_token = random_token("gbot_", 32)?;
+        let raw_pairing_code = random_token("pair_", 12)?;
+        let oauth_client_id = format!("gray-bot-{name}-{}", random_hex(6)?);
+        let raw_client_secret = random_token("gbcs_", 24)?;
+        let record = BotRecord {
+            name: name.clone(),
+            kind,
+            display_name: display_name.clone(),
+            session_id: session_id.clone(),
+            token_hash: sha256_hex(&raw_token),
+            pairing_hash: sha256_hex(&raw_pairing_code),
+            pairing_expires_at: now_secs() + PAIRING_TTL_SECS,
+            oauth_client_id,
+            oauth_client_secret_hash: sha256_hex(&raw_client_secret),
+            oauth_tokens: Vec::new(),
+            webhook_url: None,
+            webhook_token: None,
+            webhook_secret: None,
+            created_at: now_secs(),
+            last_seen_at: None,
+        };
+        ensure_bot_session(home, &session_id, &display_name)?;
+        cfg.bots.insert(name.clone(), record.clone());
+        Ok(CreatedBot { record, raw_token, raw_pairing_code, raw_client_secret })
+    })
 }
 
 pub fn rotate_bot(home: &Path, raw_name: &str) -> anyhow::Result<CreatedBot> {
     let name = validate_bot_name(raw_name)?;
-    let mut cfg = load_config(home)?;
-    let bot = cfg.bots.get_mut(&name).ok_or_else(|| anyhow!("no bot named '{name}'"))?;
-    let raw_token = random_token("gbot_", 32)?;
-    let raw_pairing_code = random_token("pair_", 12)?;
-    let raw_client_secret = random_token("gbcs_", 24)?;
-    bot.token_hash = sha256_hex(&raw_token);
-    bot.pairing_hash = sha256_hex(&raw_pairing_code);
-    bot.pairing_expires_at = now_secs() + PAIRING_TTL_SECS;
-    bot.oauth_client_secret_hash = sha256_hex(&raw_client_secret);
-    bot.oauth_tokens.clear();
-    let record = bot.clone();
-    save_config(home, &cfg)?;
-    Ok(CreatedBot { record, raw_token, raw_pairing_code, raw_client_secret })
+    update_config(home, |cfg| {
+        let bot = cfg.bots.get_mut(&name).ok_or_else(|| anyhow!("no bot named '{name}'"))?;
+        let raw_token = random_token("gbot_", 32)?;
+        let raw_pairing_code = random_token("pair_", 12)?;
+        let raw_client_secret = random_token("gbcs_", 24)?;
+        bot.token_hash = sha256_hex(&raw_token);
+        bot.pairing_hash = sha256_hex(&raw_pairing_code);
+        bot.pairing_expires_at = now_secs() + PAIRING_TTL_SECS;
+        bot.oauth_client_secret_hash = sha256_hex(&raw_client_secret);
+        bot.oauth_tokens.clear();
+        let record = bot.clone();
+        Ok(CreatedBot { record, raw_token, raw_pairing_code, raw_client_secret })
+    })
 }
 
 pub fn new_pairing_code(home: &Path, raw_name: &str) -> anyhow::Result<(BotRecord, String)> {
     let name = validate_bot_name(raw_name)?;
-    let mut cfg = load_config(home)?;
-    let bot = cfg.bots.get_mut(&name).ok_or_else(|| anyhow!("no bot named '{name}'"))?;
-    let raw = random_token("pair_", 12)?;
-    bot.pairing_hash = sha256_hex(&raw);
-    bot.pairing_expires_at = now_secs() + PAIRING_TTL_SECS;
-    let record = bot.clone();
-    save_config(home, &cfg)?;
-    Ok((record, raw))
+    update_config(home, |cfg| {
+        let bot = cfg.bots.get_mut(&name).ok_or_else(|| anyhow!("no bot named '{name}'"))?;
+        let raw = random_token("pair_", 12)?;
+        bot.pairing_hash = sha256_hex(&raw);
+        bot.pairing_expires_at = now_secs() + PAIRING_TTL_SECS;
+        let record = bot.clone();
+        Ok((record, raw))
+    })
 }
 
 pub fn remove_bot(home: &Path, raw_name: &str) -> anyhow::Result<BotRecord> {
     let name = validate_bot_name(raw_name)?;
-    let mut cfg = load_config(home)?;
-    let removed = cfg.bots.remove(&name).ok_or_else(|| anyhow!("no bot named '{name}'"))?;
-    save_config(home, &cfg)?;
+    let removed = update_config(home, |cfg| cfg.bots.remove(&name).ok_or_else(|| anyhow!("no bot named '{name}'")))?;
     let _ = std::fs::remove_dir(bot_workdir(home, &removed.session_id));
 
-    let mut subs = load_subscriptions(home)?;
-    subs.items.retain(|_, s| s.bot != name);
-    save_subscriptions(home, &subs)?;
+    update_subscriptions(home, |subs| {
+        subs.items.retain(|_, s| s.bot != name);
+        Ok(())
+    })?;
 
-    let mut oauth = load_oauth(home)?;
-    oauth.pending.retain(|_, p| {
-        p.approved_bot.as_deref() != Some(name.as_str()) && p.bot_hint.as_deref() != Some(name.as_str())
-    });
-    save_oauth(home, &oauth)?;
+    update_oauth(home, |oauth| {
+        oauth.pending.retain(|_, p| {
+            p.approved_bot.as_deref() != Some(name.as_str()) && p.bot_hint.as_deref() != Some(name.as_str())
+        });
+        Ok(())
+    })?;
     asks::forget(home, &name)?;
 
     Ok(removed)

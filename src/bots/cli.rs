@@ -15,7 +15,7 @@ use crate::bots::setup::{effective_public_url, format_add_instructions, format_s
 use crate::bots::store::{
     BotsConfig, PAIRING_TTL_SECS, PendingAuth, RequestStatus, add_bot, append_session_message, ensure_bot_session,
     load_config, load_oauth, load_queue, load_subscriptions, new_pairing_code, now_secs, remove_bot, rotate_bot,
-    save_config, save_oauth, update_queue, validate_bot_name, visible_text,
+    update_config, update_oauth, update_queue, validate_bot_name, visible_text,
 };
 
 #[derive(Subcommand, Debug)]
@@ -132,9 +132,10 @@ pub async fn run(cmd: BotsCmd) -> anyhow::Result<()> {
     match cmd {
         BotsCmd::Add { name, kind, port } => {
             if let Some(p) = port {
-                let mut cfg = load_config(&home)?;
-                cfg.port = p;
-                save_config(&home, &cfg)?;
+                update_config(&home, |cfg| {
+                    cfg.port = p;
+                    Ok(())
+                })?;
             }
             let created = add_bot(&home, &name, kind.as_deref())?;
             let cfg = load_config(&home)?;
@@ -184,10 +185,12 @@ pub async fn run(cmd: BotsCmd) -> anyhow::Result<()> {
             print!("{}", format_setup_instructions(&cfg, bot));
         }
         BotsCmd::Url { url, clear } => {
-            let mut cfg = load_config(&home)?;
+            let cfg = load_config(&home)?;
             if clear {
-                cfg.public_url = None;
-                save_config(&home, &cfg)?;
+                update_config(&home, |cfg| {
+                    cfg.public_url = None;
+                    Ok(())
+                })?;
                 println!("Cleared configured public URL.");
                 return Ok(());
             }
@@ -197,8 +200,10 @@ pub async fn run(cmd: BotsCmd) -> anyhow::Result<()> {
                     ensure!(parsed.scheme() == "https", "public URL must use https://");
                     ensure!(parsed.host_str().is_some(), "public URL must include a host");
                     let clean = raw.trim().trim_end_matches('/').to_string();
-                    cfg.public_url = Some(clean.clone());
-                    save_config(&home, &cfg)?;
+                    update_config(&home, |cfg| {
+                        cfg.public_url = Some(clean.clone());
+                        Ok(())
+                    })?;
                     println!("Saved public HTTPS URL: {clean}");
                     println!("MCP endpoint URL: {clean}/mcp");
                 }
@@ -224,22 +229,21 @@ pub async fn run(cmd: BotsCmd) -> anyhow::Result<()> {
             if let Some(raw) = url.as_deref().filter(|_| !clear) {
                 webhook_client(raw).await?;
             }
-            let mut cfg = load_config(&home)?;
-            let bot = cfg.bots.get_mut(&name).ok_or_else(|| anyhow!("no bot named '{name}'"))?;
-            if clear {
-                bot.webhook_url = None;
-                bot.webhook_token = None;
-                bot.webhook_secret = None;
-                save_config(&home, &cfg)?;
-                println!("Gray no longer wakes '{name}'.");
-                return Ok(());
+            if !clear && url.is_none() {
+                return Err(anyhow!("Give the address that wakes the bot, or use --clear."));
             }
-            let raw_url = url.ok_or_else(|| anyhow!("Give the address that wakes the bot, or use --clear."))?;
-            bot.webhook_url = Some(raw_url);
-            bot.webhook_token = token.filter(|t| !t.is_empty());
-            bot.webhook_secret = secret.filter(|t| !t.is_empty());
-            save_config(&home, &cfg)?;
-            println!("Saved. Gray will now wake '{name}' when it has something for it.");
+            update_config(&home, |cfg| {
+                let bot = cfg.bots.get_mut(&name).ok_or_else(|| anyhow!("no bot named '{name}'"))?;
+                bot.webhook_url = url.filter(|_| !clear);
+                bot.webhook_token = token.filter(|t| !clear && !t.is_empty());
+                bot.webhook_secret = secret.filter(|t| !clear && !t.is_empty());
+                Ok(())
+            })?;
+            if clear {
+                println!("Gray no longer wakes '{name}'.");
+            } else {
+                println!("Saved. Gray will now wake '{name}' when it has something for it.");
+            }
         }
         BotsCmd::Connect { name } => println!("{}", connect::connect(&home, &name)?),
         BotsCmd::Start => println!("{}", service::start(&home)?),
@@ -249,7 +253,10 @@ pub async fn run(cmd: BotsCmd) -> anyhow::Result<()> {
             let effective_port = port.unwrap_or(cfg.port);
             if cfg.port != effective_port {
                 cfg.port = effective_port;
-                let _ = save_config(&home, &cfg);
+                let _ = update_config(&home, |cfg| {
+                    cfg.port = effective_port;
+                    Ok(())
+                });
             }
             http::serve(home, effective_port, public_url).await?;
         }
@@ -458,22 +465,24 @@ pub fn approve_oauth_request(home: &Path, auth_id: &str, raw_bot: &str) -> anyho
     let bot_name = validate_bot_name(raw_bot)?;
     let cfg = load_config(home)?;
     ensure!(cfg.bots.contains_key(&bot_name), "no bot named '{bot_name}'");
-    let mut oauth = load_oauth(home)?;
-    let pending = oauth.pending.get_mut(auth_id).ok_or_else(|| anyhow!("no pending OAuth request '{auth_id}'"))?;
-    ensure!(
-        !pending.used && !pending.denied && pending.expires_at > now_secs(),
-        "OAuth request expired or already handled"
-    );
-    pending.approved_bot = Some(bot_name.clone());
-    save_oauth(home, &oauth)?;
+    update_oauth(home, |oauth| {
+        let pending = oauth.pending.get_mut(auth_id).ok_or_else(|| anyhow!("no pending OAuth request '{auth_id}'"))?;
+        ensure!(
+            !pending.used && !pending.denied && pending.expires_at > now_secs(),
+            "OAuth request expired or already handled"
+        );
+        pending.approved_bot = Some(bot_name.clone());
+        Ok(())
+    })?;
     Ok(format!("Approved OAuth login {auth_id} for bot '{bot_name}'. Click Approve in the browser window to finish."))
 }
 
 pub fn deny_oauth_request(home: &Path, auth_id: &str) -> anyhow::Result<String> {
-    let mut oauth = load_oauth(home)?;
-    let pending = oauth.pending.get_mut(auth_id).ok_or_else(|| anyhow!("no pending OAuth request '{auth_id}'"))?;
-    pending.denied = true;
-    save_oauth(home, &oauth)?;
+    update_oauth(home, |oauth| {
+        let pending = oauth.pending.get_mut(auth_id).ok_or_else(|| anyhow!("no pending OAuth request '{auth_id}'"))?;
+        pending.denied = true;
+        Ok(())
+    })?;
     Ok(format!("Denied OAuth login {auth_id}."))
 }
 
