@@ -278,8 +278,11 @@ async fn deliver_webhook(webhook_url: &str, bot: &BotRecord, reply_text: &str) -
         req = req.header("Authorization", format!("Bearer {tok}"));
     }
     if let Some(secret) = bot.webhook_secret.as_deref().filter(|s| !s.is_empty()) {
+        let sent_at = now_secs().to_string();
+        let signed = format!("{sent_at}.{body}");
         req = req
-            .header("X-Hub-Signature-256", format!("sha256={}", hmac_sha256_hex(secret.as_bytes(), body.as_bytes())?));
+            .header("X-Webhook-Signature-V2", hmac_sha256_hex(secret.as_bytes(), signed.as_bytes())?)
+            .header("X-Webhook-Timestamp", sent_at);
     }
     let req = req.body(body);
     let retry = req.try_clone();

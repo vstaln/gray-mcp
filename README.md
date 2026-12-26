@@ -213,7 +213,8 @@ The bot answers with `bot_answer`, and only for questions asked of it.
 Answers are passed to the model as untrusted data and never start a turn.
 `gray bots webhook NAME URL` lets Gray wake a bot; the address may be public
 https or http on this computer, with `--token` for a Bearer header and
-`--secret` for an `X-Hub-Signature-256` signature of the body.
+`--secret` for an `X-Webhook-Signature-V2` signature of `X-Webhook-Timestamp`, a full
+stop and the body.
 
 **Approving.** Every message a bot sends waits for you: `gray bots approvals`,
 then `gray bots approve ID` or `deny ID`, or the Bots page. There is no

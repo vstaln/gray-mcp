@@ -5,7 +5,7 @@
 https://github.com/mvanhorn/agent-tincan
 
 Ported into `src/bots/deliver.rs`: waking a bot with a POST whose body carries
-a `message` field, signing it as `X-Hub-Signature-256`, and retrying once with
+a `message` field, signing it with a shared secret, and retrying once with
 the same `Idempotency-Key`.
 
 ```text
