@@ -1,8 +1,6 @@
 use std::io::Write;
-use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
 
 use anyhow::{anyhow, ensure};
 use serde_json::{Value, json};
@@ -12,6 +10,7 @@ use crate::bots::cli::{
     approve_oauth_request, approve_request, deny_oauth_request, deny_request, describe_auth, redirect_host,
     send_outbound_message,
 };
+use crate::bots::service;
 use crate::bots::setup::{effective_public_url, format_add_instructions, format_setup_instructions, tunnel_commands};
 use crate::bots::store::{
     BotRecord, BotsConfig, PAIRING_TTL_SECS, RequestStatus, add_bot, bots_dir, load_config, load_oauth, load_queue,
@@ -68,8 +67,8 @@ pub async fn run(home: &Path, args: &[String]) -> anyhow::Result<()> {
             };
             save_ui_note(home, &note);
         }
-        "start" => save_ui_note(home, &start_server(home)?),
-        "stop" => save_ui_note(home, &stop_server(home)?),
+        "start" => save_ui_note(home, &service::start(home)?),
+        "stop" => save_ui_note(home, &service::stop(home)?),
         "remove" => {
             let name = args.get(1).ok_or_else(|| anyhow!("missing bot name"))?;
             let removed = remove_bot(home, name)?;
@@ -199,7 +198,7 @@ fn render_main(home: &Path) -> anyhow::Result<Value> {
     let oauth = load_oauth(home).unwrap_or_default();
     let subs = load_subscriptions(home).unwrap_or_default();
     let now = now_secs();
-    let running = server_listening(cfg.port);
+    let running = service::listening(cfg.port);
     let (base_url, known_url) = effective_public_url(&cfg);
     let (funnel_cmd, cf_cmd) = tunnel_commands(cfg.port);
 
@@ -349,7 +348,7 @@ fn render_main(home: &Path) -> anyhow::Result<Value> {
                 "title": if running { "Running" } else { "Stopped" },
                 "detail": endpoint_status,
                 "tone": if running { "ok" } else { "warn" },
-                "actions": [match (running, server_pid(home)) {
+                "actions": [match (running, service::owned_pid(home)) {
                     (false, _) => json!({"label": "Start", "primary": true, "argv": ["bots", "page", "start"]}),
                     (true, Some(_)) => json!({"label": "Stop", "argv": ["bots", "page", "stop"]}),
                     (true, None) => json!({"label": "Copy address", "icon": "copy", "argv": ["bots", "page", "copy-local"]}),
@@ -454,59 +453,6 @@ fn push_detail(bot: &BotRecord, _cfg: &BotsConfig) -> String {
     } else {
         bot.kind.push_summary().to_string()
     }
-}
-
-fn pid_path(home: &Path) -> PathBuf {
-    bots_dir(home).join("server.pid")
-}
-
-fn server_pid(home: &Path) -> Option<u32> {
-    let pid: u32 = std::fs::read_to_string(pid_path(home)).ok()?.trim().parse().ok()?;
-    let out = Command::new("ps").args(["-ww", "-o", "args=", "-p", &pid.to_string()]).output().ok()?;
-    let args = String::from_utf8_lossy(&out.stdout).into_owned();
-    args.contains("bots serve").then_some(pid)
-}
-
-fn start_server(home: &Path) -> anyhow::Result<String> {
-    let port = load_config(home)?.port;
-    ensure!(!server_listening(port), "port {port} is already in use");
-    let log = std::fs::File::create(bots_dir(home).join("server.log"))?;
-    let mut command = Command::new(std::env::current_exe()?);
-    command
-        .args(["bots", "serve", "--port", &port.to_string()])
-        .env("GRAY_HOME", home)
-        .stdin(Stdio::null())
-        .stdout(log.try_clone()?)
-        .stderr(log);
-    #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(&mut command, 0);
-    let mut child = command.spawn()?;
-    for _ in 0..50 {
-        if server_listening(port) {
-            write_private(&pid_path(home), child.id().to_string().as_bytes())?;
-            return Ok(format!("Started. Bots on this computer can connect to http://127.0.0.1:{port}/mcp."));
-        }
-        if child.try_wait()?.is_some() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    let _ = child.kill();
-    let said = std::fs::read_to_string(bots_dir(home).join("server.log")).unwrap_or_default();
-    Err(anyhow!("the bot server did not start: {}", said.trim()))
-}
-
-fn stop_server(home: &Path) -> anyhow::Result<String> {
-    let pid = server_pid(home).ok_or_else(|| anyhow!("the server was started elsewhere; stop it there"))?;
-    let ended = Command::new("kill").arg(pid.to_string()).status()?;
-    ensure!(ended.success(), "could not stop the bot server (process {pid})");
-    let _ = std::fs::remove_file(pid_path(home));
-    Ok("Stopped. Bots can't reach Gray until you start it again.".into())
-}
-
-fn server_listening(port: u16) -> bool {
-    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    TcpStream::connect_timeout(&addr, Duration::from_millis(80)).is_ok()
 }
 
 fn ago(ts: u64, now: u64) -> String {

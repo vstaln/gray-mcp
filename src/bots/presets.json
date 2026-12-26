@@ -1,0 +1,23 @@
+[
+  {"id": "hermes", "name": "Hermes Agent", "aliases": ["hermes-agent"], "place": "computer", "wake": "webhook",
+   "steps": "Run `hermes mcp add gray --url {url}`, say yes when it asks about authentication, and paste this token: {token}\nThen start a new Hermes chat or run /reload mcp."},
+  {"id": "openclaw", "name": "OpenClaw", "aliases": [], "place": "computer", "wake": "checks",
+   "steps": "Run `openclaw mcp add gray --url {url} --transport streamable-http --header \"Authorization=Bearer {token}\"`"},
+  {"id": "mausbot", "name": "OpenMausBot", "aliases": ["openmausbot", "openmaus", "maus"], "place": "computer", "wake": "checks",
+   "steps": "Open Apps > MCP servers > Add MCP server, paste this line, then press Add:\n`claude mcp add --transport http gray {url} --header \"Authorization: Bearer {token}\"`"},
+  {"id": "openbot", "name": "OpenBot", "aliases": [], "place": "computer", "wake": "checks",
+   "steps": "Add a custom MCP server with the address {url} and the header `Authorization: Bearer {token}`."},
+  {"id": "grok", "name": "Grok Bot", "aliases": ["grok-bot", "grokbot"], "place": "online", "wake": "webhook",
+   "steps": "In Grok Bot, open Connect apps, choose Add a custom connector, pick Remote HTTPS and enter {url}\nWhen it asks you to sign in, use the pairing code {code}.",
+   "wake_steps": "Ask Grok Bot for a routine with a webhook trigger that reads and answers Gray's messages. Copy the routine's address and key into Gray."},
+  {"id": "dots", "name": "OpenAI Dots", "aliases": ["openai-dots", "chatgpt-dots", "chatgpt"], "place": "online", "wake": "events",
+   "steps": "On ChatGPT's website, add a custom MCP plugin with the address {url}\nWhen it asks you to sign in, use the pairing code {code}.\nThen tell your dot: subscribe to new messages from Gray and answer them.\nSome ChatGPT plans only allow custom plugins to read, which stops the dot from sending."},
+  {"id": "duet", "name": "Claude Duet", "aliases": ["claude-duet", "claude"], "place": "online", "wake": "checks",
+   "steps": "On claude.ai, open Customize > Connectors > Add custom connector and enter {url}\nWhen it asks you to sign in, use the pairing code {code}.\nThen tell Duet: when you check in, read Gray's messages and answer them."},
+  {"id": "muse", "name": "Meta Muse", "aliases": ["meta-muse"], "place": "online", "wake": "checks",
+   "steps": "In a Muse chat, say: Connect to my custom MCP server at {url}\nWhen it asks you to sign in, use the pairing code {code}."},
+  {"id": "manus", "name": "Manus", "aliases": ["cue"], "place": "online", "wake": "checks",
+   "steps": "Open Connectors, add a Custom MCP server and enter {url}\nWhen it asks you to sign in, use the pairing code {code}."},
+  {"id": "other", "name": "Another bot", "aliases": [], "place": "computer", "wake": "checks",
+   "steps": "Add a Streamable HTTP MCP server with the address {url} and the header `Authorization: Bearer {token}`. If the bot signs in instead, use the pairing code {code}."}
+]
