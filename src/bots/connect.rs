@@ -12,8 +12,8 @@ use crate::bots::store::{
     add_bot, bots_dir, load_config, now_secs, random_hex, rotate_bot, update_config, validate_bot_name, write_private,
 };
 
-const TIME_LIMIT: Duration = Duration::from_secs(18);
-const STEP_LIMIT: Duration = Duration::from_secs(12);
+const TIME_LIMIT: Duration = Duration::from_secs(90);
+const STEP_LIMIT: Duration = Duration::from_secs(30);
 
 pub struct Found {
     pub installed: bool,
