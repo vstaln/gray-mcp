@@ -126,6 +126,7 @@ impl ServerState {
         hosts
     }
 
+    #[allow(clippy::result_large_err)]
     fn validate_host_and_origin(&self, cfg: &BotsConfig, headers: &HeaderMap) -> Result<(), Response> {
         let allowed = self.allowed_hosts(cfg);
         if let Some(host_val) = headers.get(header::HOST) {
@@ -231,6 +232,7 @@ fn rate_limited() -> Response {
     resp
 }
 
+#[allow(clippy::result_large_err)]
 fn check_content_length(headers: &HeaderMap) -> Result<(), Response> {
     if let Some(len) =
         headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|s| s.parse::<usize>().ok())
