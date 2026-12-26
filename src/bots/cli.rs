@@ -5,6 +5,7 @@ use anyhow::{Context, anyhow, ensure};
 use clap::Subcommand;
 use url::Url;
 
+use crate::bots::connect;
 use crate::bots::deliver::{push_reply_to_bot, run_bot_turn, webhook_client};
 use crate::bots::http;
 use crate::bots::page;
@@ -69,6 +70,11 @@ pub enum BotsCmd {
         secret: Option<String>,
         #[arg(long, help = "Stop waking this bot")]
         clear: bool,
+    },
+    #[command(about = "Connect a bot in one step")]
+    Connect {
+        #[arg(help = "The bot's name, for example hermes")]
+        name: String,
     },
     #[command(about = "Start the bot server and keep it running")]
     Start,
@@ -235,6 +241,7 @@ pub async fn run(cmd: BotsCmd) -> anyhow::Result<()> {
             save_config(&home, &cfg)?;
             println!("Saved. Gray will now wake '{name}' when it has something for it.");
         }
+        BotsCmd::Connect { name } => println!("{}", connect::connect(&home, &name)?),
         BotsCmd::Start => println!("{}", service::start(&home)?),
         BotsCmd::Stop => println!("{}", service::stop(&home)?),
         BotsCmd::Serve { port, public_url } => {

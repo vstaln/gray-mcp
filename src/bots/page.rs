@@ -13,7 +13,7 @@ use crate::bots::cli::{
 use crate::bots::service;
 use crate::bots::setup::{effective_public_url, format_add_instructions, format_setup_instructions, tunnel_commands};
 use crate::bots::store::{
-    BotRecord, BotsConfig, PAIRING_TTL_SECS, RequestStatus, add_bot, bots_dir, load_config, load_oauth, load_queue,
+    BotRecord, PAIRING_TTL_SECS, RequestStatus, add_bot, bots_dir, load_config, load_oauth, load_queue,
     load_subscriptions, new_pairing_code, now_secs, remove_bot, rotate_bot, save_config, validate_bot_name,
     visible_text, write_private,
 };

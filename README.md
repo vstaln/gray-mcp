@@ -201,6 +201,13 @@ is merged over the built-in one by `id`:
 `place` is `computer` or `online` and `wake` is `events`, `webhook` or
 `checks`. The steps may use `{url}`, `{token}`, `{code}` and `{name}`.
 
+**One click.** `gray bots connect NAME` adds the bot, starts the server and,
+for Hermes and OpenClaw, runs the bot's own setup commands. For an online bot
+it copies Gray's public address and opens the bot's website. A preset may add
+`program`, `before`, `connect` (lists of arguments, never a shell), `input`
+(what each `connect` command reads), `connect_wake`, `calls_in` and `open`,
+using `{url}`, `{token}`, `{name}`, `{secret}` and `{wake_url}`.
+
 **Asking.** In a session, Gray has `bots_list`, `bots_ask` and `bots_read`.
 The bot answers with `bot_answer`, and only for questions asked of it.
 Answers are passed to the model as untrusted data and never start a turn.

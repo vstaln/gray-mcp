@@ -272,7 +272,8 @@ async fn deliver_webhook(webhook_url: &str, bot: &BotRecord, reply_text: &str) -
         "message": reply_text,
         "timestamp": Utc::now().to_rfc3339(),
     }))?;
-    let mut req = client.post(url).header("Content-Type", "application/json");
+    let key = random_token("wake_", 16)?;
+    let mut req = client.post(url).header("Content-Type", "application/json").header("Idempotency-Key", key);
     if let Some(tok) = bot.webhook_token.as_deref().filter(|t| !t.is_empty()) {
         req = req.header("Authorization", format!("Bearer {tok}"));
     }
@@ -280,7 +281,16 @@ async fn deliver_webhook(webhook_url: &str, bot: &BotRecord, reply_text: &str) -
         req = req
             .header("X-Hub-Signature-256", format!("sha256={}", hmac_sha256_hex(secret.as_bytes(), body.as_bytes())?));
     }
-    let resp = req.body(body).send().await.map_err(|e| e.without_url())?;
+    let req = req.body(body);
+    let retry = req.try_clone();
+    let mut sent = req.send().await;
+    if sent.as_ref().map_or(true, |r| r.status().is_server_error())
+        && let Some(retry) = retry
+    {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        sent = retry.send().await;
+    }
+    let resp = sent.map_err(|e| e.without_url())?;
     ensure!(resp.status().is_success(), "webhook returned HTTP {}", resp.status());
     Ok(())
 }

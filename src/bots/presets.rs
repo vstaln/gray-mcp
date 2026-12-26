@@ -37,6 +37,14 @@ pub struct Preset {
     pub program: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub connect: Vec<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub before: Vec<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub input: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub connect_wake: Vec<Vec<String>>,
+    #[serde(default)]
+    pub calls_in: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open: Option<String>,
 }
