@@ -1,12 +1,29 @@
 use std::path::Path;
 use std::process::Command;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
 use crate::bots::presets::{self, Place};
 use crate::bots::store::{BotRecord, BotsConfig, PAIRING_TTL_SECS};
 
+const ASKED_AGAIN: Duration = Duration::from_secs(30);
+
 pub fn detect_tailscale_host() -> Option<String> {
+    static KNOWN: Mutex<Option<(Instant, Option<String>)>> = Mutex::new(None);
+    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, host)) = known.as_ref()
+        && at.elapsed() < ASKED_AGAIN
+    {
+        return host.clone();
+    }
+    let host = ask_tailscale();
+    *known = Some((Instant::now(), host.clone()));
+    host
+}
+
+fn ask_tailscale() -> Option<String> {
     let out = Command::new("tailscale").args(["status", "--json"]).output().ok()?;
     if !out.status.success() {
         return None;
