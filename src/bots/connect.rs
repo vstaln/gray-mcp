@@ -105,7 +105,7 @@ pub fn connect(home: &Path, raw_name: &str) -> anyhow::Result<String> {
 
     let seen = load_config(home)?.bots.get(&name).is_some_and(|b| b.last_seen_at.is_some());
     Ok(if seen {
-        format!("{title} is connected.{wake_note}")
+        format!("{title} is connected.{wake_note}{}", preset.after)
     } else {
         format!("Gray added itself to {title}, which will show as connected when it first calls in.{wake_note}")
     })

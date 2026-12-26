@@ -47,6 +47,8 @@ pub struct Preset {
     pub connect_wake: Vec<Vec<String>>,
     #[serde(default)]
     pub calls_in: bool,
+    #[serde(default)]
+    pub after: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open: Option<String>,
 }
