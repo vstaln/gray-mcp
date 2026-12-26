@@ -18,15 +18,16 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use url::Url;
 
+use crate::bots::asks::{self, AskStatus};
 use crate::bots::deliver::{
-    MAX_FETCH_BYTES, build_pinned_client, read_capped, validate_public_https_url, verify_event_callback,
+    MAX_FETCH_BYTES, build_pinned_client, notify_owner, read_capped, validate_public_https_url, verify_event_callback,
 };
 use crate::bots::setup::detect_tailscale_host;
 use crate::bots::store::{
     BotRecord, BotRequest, BotsConfig, EventSubscription, OAuthClient, OAuthTokenRecord, PendingAuth, RequestStatus,
     authenticate_bearer, canonical_json, consume_pairing_code, ct_eq_str, decode_whsec, load_config, load_oauth,
-    load_queue, load_subscriptions, now_secs, random_token, read_bot_transcript, save_config, save_oauth, save_queue,
-    save_subscriptions, sha256_b64url, sha256_hex, visible_text,
+    load_queue, load_subscriptions, now_secs, random_token, read_bot_transcript, save_config, save_oauth,
+    save_subscriptions, sha256_b64url, sha256_hex, update_queue, visible_text,
 };
 
 pub const MAX_BODY_BYTES: usize = 64 * 1024;
@@ -46,6 +47,7 @@ const RATE_WINDOW: Duration = Duration::from_secs(60);
 const ACCESS_TOKEN_TTL: u64 = 3600;
 const AUTH_CODE_TTL: u64 = 600;
 const SUB_TTL: u64 = 24 * 3600;
+const NOTIFY_WINDOW: Duration = Duration::from_secs(300);
 
 struct Limits {
     class: &'static str,
@@ -88,6 +90,7 @@ struct ServerState {
     tailscale_host: Option<String>,
     limiter: RateLimiter,
     state_lock: tokio::sync::Mutex<()>,
+    notified: Mutex<HashMap<String, Instant>>,
 }
 
 impl ServerState {
@@ -164,6 +167,15 @@ impl ServerState {
         format!("http://127.0.0.1:{}", self.port)
     }
 
+    fn tell_owner(&self, key: &str, text: String) {
+        let mut sent = self.notified.lock().unwrap_or_else(|p| p.into_inner());
+        if sent.get(key).is_some_and(|at| at.elapsed() < NOTIFY_WINDOW) {
+            return;
+        }
+        sent.insert(key.to_string(), Instant::now());
+        notify_owner(&self.home, text);
+    }
+
     fn allow_unauthenticated(&self, headers: &HeaderMap, limits: &Limits) -> bool {
         let client = headers
             .get_all("x-forwarded-for")
@@ -236,6 +248,7 @@ pub async fn serve(home: PathBuf, port: u16, public_url: Option<String>) -> anyh
         tailscale_host: detect_tailscale_host(),
         limiter: RateLimiter::new(),
         state_lock: tokio::sync::Mutex::new(()),
+        notified: Mutex::new(HashMap::new()),
     });
 
     let app = Router::new()
@@ -568,6 +581,8 @@ async fn oauth_authorize_get(
         expires_at: now + AUTH_CODE_TTL,
     };
     let page = authorize_page(StatusCode::OK, &pending, &cfg, pending.bot_hint.as_deref(), None);
+    let waiting = pending.bot_hint.as_ref().and_then(|name| cfg.bots.get(name));
+    let notice = waiting.map_or_else(|| "A bot".to_string(), |b| b.display_name.clone());
     {
         let _guard = st.state_lock.lock().await;
         let mut oauth = load_oauth(&st.home).unwrap_or_default();
@@ -578,6 +593,7 @@ async fn oauth_authorize_get(
             return text_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
         }
     }
+    st.tell_owner(&format!("sign-in {notice}"), format!("{notice} is waiting for you to approve its sign-in to Gray."));
     page
 }
 
@@ -1165,7 +1181,7 @@ fn handle_initialize(params: &Value, bot: &BotRecord) -> Result<Value, (i64, Str
             "version": env!("CARGO_PKG_VERSION"),
         },
         "instructions": format!(
-            "Connected to Gray as '{}' in your own isolated conversation. Use bot_send_message to leave a message for Gray and bot_read_replies to read replies in this conversation only. Every request waits for owner approval on the laptop. You cannot view other chats, run commands, or modify files directly.",
+            "Connected to Gray as '{}' in your own isolated conversation. Use bot_send_message to leave a message for Gray and bot_read_replies to read replies in this conversation only. When Gray asks you a question, answer it with bot_answer. Every message you send with bot_send_message waits for owner approval on the laptop. You cannot view other chats, run commands, or modify files directly.",
             bot.display_name
         ),
     }))
@@ -1201,7 +1217,7 @@ fn handle_tools_list(bot: &BotRecord) -> Value {
             {
                 "name": "bot_read_replies",
                 "description": format!(
-                    "Read replies and recent request status in your own '{}' conversation with Gray. Cannot access any other conversation.",
+                    "Read replies, recent request status and the questions Gray is waiting for you to answer in your own '{}' conversation. Cannot access any other conversation.",
                     bot.display_name
                 ),
                 "inputSchema": {
@@ -1220,6 +1236,25 @@ fn handle_tools_list(bot: &BotRecord) -> Value {
                     "readOnlyHint": true,
                     "destructiveHint": false,
                     "idempotentHint": true,
+                    "openWorldHint": false
+                }
+            },
+            {
+                "name": "bot_answer",
+                "description": "Answer a question Gray asked you. Use the ask_id from the question or from bot_read_replies.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "ask_id": {"type": "string", "description": "The id of the question."},
+                        "answer": {"type": "string", "description": "Your answer, up to 32 KiB."}
+                    },
+                    "required": ["ask_id", "answer"],
+                    "additionalProperties": false
+                },
+                "annotations": {
+                    "readOnlyHint": false,
+                    "destructiveHint": false,
+                    "idempotentHint": false,
                     "openWorldHint": false
                 }
             }
@@ -1272,10 +1307,13 @@ async fn handle_tools_call(
             };
             {
                 let _guard = st.state_lock.lock().await;
-                let mut q = load_queue(&st.home).unwrap_or_default();
-                q.requests.push(item);
-                save_queue(&st.home, &q).map_err(|e| (-32603, e.to_string(), None))?;
+                update_queue(&st.home, |q| {
+                    q.requests.push(item);
+                    Ok(())
+                })
+                .map_err(|e| (-32603, e.to_string(), None))?;
             }
+            st.tell_owner(&bot.name, format!("{} has a message waiting for your approval in Gray.", bot.display_name));
             let text = format!(
                 "Message queued for owner approval on this computer (request_id: {req_id}). Check back with bot_read_replies once approved."
             );
@@ -1332,6 +1370,18 @@ async fn handle_tools_call(
                     r["message"].as_str().unwrap_or("")
                 ));
             }
+            let waiting: Vec<Value> = asks::load(&st.home)
+                .into_iter()
+                .filter(|a| a.bot == bot.name && a.status == AskStatus::Waiting)
+                .map(|a| json!({"ask_id": a.id, "question": a.text, "asked_at": a.created_at}))
+                .collect();
+            for a in &waiting {
+                lines.push(format!(
+                    "[Gray is waiting for your answer, ask_id {}. Use bot_answer]: {}",
+                    a["ask_id"].as_str().unwrap_or(""),
+                    a["question"].as_str().unwrap_or("")
+                ));
+            }
             let summary = if lines.is_empty() { "(no messages yet)".into() } else { lines.join("\n") };
             Ok(json!({
                 "content": [{"type": "text", "text": summary}],
@@ -1339,13 +1389,28 @@ async fn handle_tools_call(
                     "bot": bot.name,
                     "messages": transcript,
                     "requests": recent_requests,
+                    "waiting_asks": waiting,
                 },
                 "isError": false
             }))
         }
+        "bot_answer" => {
+            if obj.keys().any(|k| k != "ask_id" && k != "answer") {
+                return Err((-32602, "unexpected argument; only 'ask_id' and 'answer' are allowed".into(), None));
+            }
+            let ask_id = obj.get("ask_id").and_then(Value::as_str).unwrap_or("");
+            let answer = obj.get("answer").and_then(Value::as_str).unwrap_or("");
+            match asks::answer(&st.home, &bot.name, ask_id, answer) {
+                Ok(_) => Ok(json!({
+                    "content": [{"type": "text", "text": "Your answer was delivered to Gray."}],
+                    "isError": false
+                })),
+                Err(e) => Ok(tool_error(&e.to_string())),
+            }
+        }
         other => Err((
             -32602,
-            format!("unknown tool '{other}'; only bot_send_message and bot_read_replies are exposed"),
+            format!("unknown tool '{other}'; only bot_send_message, bot_read_replies and bot_answer are exposed"),
             None,
         )),
     }

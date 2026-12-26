@@ -33,6 +33,12 @@ pub struct Preset {
     pub steps: String,
     #[serde(default)]
     pub wake_steps: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub connect: Vec<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open: Option<String>,
 }
 
 pub fn all(home: &Path) -> Vec<Preset> {
@@ -59,6 +65,21 @@ pub fn find(home: &Path, name: &str) -> Option<Preset> {
 }
 
 pub fn of(home: &Path, bot: &BotRecord) -> Option<Preset> {
-    let id = serde_json::to_value(&bot.kind).ok()?;
-    find(home, id.as_str()?).or_else(|| find(home, OTHER))
+    find(home, &bot.kind).or_else(|| find(home, OTHER))
+}
+
+pub fn label(home: &Path, bot: &BotRecord) -> String {
+    of(home, bot).map_or_else(|| "Another bot".into(), |p| p.name)
+}
+
+pub fn is_local(home: &Path, bot: &BotRecord) -> bool {
+    of(home, bot).is_none_or(|p| p.place == Place::Computer)
+}
+
+pub fn wake_summary(home: &Path, bot: &BotRecord) -> &'static str {
+    match of(home, bot).map(|p| p.wake) {
+        Some(Wake::Events) => "can be told about new messages once it subscribes",
+        Some(Wake::Webhook) => "can be woken once you add its wake address",
+        _ => "checks for messages itself",
+    }
 }

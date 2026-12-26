@@ -304,7 +304,7 @@ fn render_main(home: &Path) -> anyhow::Result<Value> {
             } else if bot.webhook_url.is_some() {
                 parts.push("webhook push set".to_string());
             } else {
-                parts.push(bot.kind.push_summary().to_string());
+                parts.push(crate::bots::presets::wake_summary(home, bot).to_string());
             }
             if let Some(seen) = bot.last_seen_at {
                 parts.push(format!("seen {}", ago(seen, now)));
@@ -341,7 +341,7 @@ fn render_main(home: &Path) -> anyhow::Result<Value> {
     };
     sections.push(json!({
         "title": "Server",
-        "fold": !cfg.bots.is_empty() && running && (known_url || cfg.bots.values().all(|b| b.kind.local())),
+        "fold": !cfg.bots.is_empty() && running && (known_url || cfg.bots.values().all(|b| crate::bots::presets::is_local(home, b))),
         "rows": [
             {
                 "id": "srv-status",
@@ -403,7 +403,7 @@ fn render_bot(home: &Path, raw_name: &str) -> anyhow::Result<Value> {
     Ok(json!({
         "version": 1,
         "title": bot.display_name,
-        "about": format!("Bot '{}' ({}) — isolated session {}", bot.name, bot.kind.label(), bot.session_id),
+        "about": format!("Bot '{}' ({}) — isolated session {}", bot.name, crate::bots::presets::label(home, bot), bot.session_id),
         "actions": [
             {"label": "Open chat", "primary": true, "session": bot.session_id},
             {"label": "Copy setup", "icon": "copy", "argv": ["bots", "page", "copy-setup", bot.name]},
@@ -424,7 +424,7 @@ fn render_bot(home: &Path, raw_name: &str) -> anyhow::Result<Value> {
                     {
                         "id": "push",
                         "title": "Outbound initiation",
-                        "detail": push_detail(bot, &cfg),
+                        "detail": push_detail(home, bot),
                     }
                 ]
             },
@@ -447,11 +447,11 @@ fn literal_block(raw: &str) -> String {
     format!("{fence}text\n{text}\n{fence}")
 }
 
-fn push_detail(bot: &BotRecord, _cfg: &BotsConfig) -> String {
+fn push_detail(home: &Path, bot: &BotRecord) -> String {
     if let Some(u) = &bot.webhook_url {
         format!("Webhook configured: {u}")
     } else {
-        bot.kind.push_summary().to_string()
+        crate::bots::presets::wake_summary(home, bot).to_string()
     }
 }
 

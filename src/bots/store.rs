@@ -12,102 +12,14 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
+use crate::bots::{asks, presets};
+
 pub const DEFAULT_PORT: u16 = 7865;
 pub const MAX_QUEUE_ITEMS: usize = 200;
 pub const MAX_OAUTH_CLIENTS: usize = 100;
 pub const MAX_PENDING_AUTH: usize = 100;
 pub const APPROVED_PREFIX: &str = "[The owner of this computer read the request below and approved this one request.";
 pub const PAIRING_TTL_SECS: u64 = 15 * 60;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum BotKind {
-    Dots,
-    Duet,
-    Grok,
-    Muse,
-    Manus,
-    Hermes,
-    Mausbot,
-    Openbot,
-    Openclaw,
-    Other,
-}
-
-impl BotKind {
-    pub fn local(self) -> bool {
-        matches!(self, Self::Hermes | Self::Mausbot | Self::Openbot | Self::Openclaw)
-    }
-
-    pub fn from_name(name: &str) -> Self {
-        match name.to_ascii_lowercase().as_str() {
-            "dots" | "openai-dots" | "chatgpt-dots" | "chatgpt" => Self::Dots,
-            "duet" | "claude-duet" | "claude" => Self::Duet,
-            "grok" | "grok-bot" | "grokbot" => Self::Grok,
-            "muse" | "meta-muse" => Self::Muse,
-            "manus" | "cue" => Self::Manus,
-            "hermes" | "hermes-agent" => Self::Hermes,
-            "mausbot" | "openmausbot" | "openmaus" | "maus" => Self::Mausbot,
-            "openbot" => Self::Openbot,
-            "openclaw" => Self::Openclaw,
-            _ => Self::Other,
-        }
-    }
-
-    pub fn parse_opt(s: &str) -> anyhow::Result<Self> {
-        match s.to_ascii_lowercase().as_str() {
-            "dots" => Ok(Self::Dots),
-            "duet" => Ok(Self::Duet),
-            "grok" => Ok(Self::Grok),
-            "other" => Ok(Self::Other),
-            other => match Self::from_name(other) {
-                Self::Other => Err(anyhow!(
-                    "unknown bot kind '{other}'; expected dots, duet, grok, muse, manus, hermes, mausbot, openbot, openclaw, or other"
-                )),
-                kind => Ok(kind),
-            },
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Dots => "OpenAI Dots",
-            Self::Duet => "Claude Duet",
-            Self::Grok => "Grok Bot",
-            Self::Muse => "Meta Muse",
-            Self::Manus => "Manus",
-            Self::Hermes => "Hermes Agent",
-            Self::Mausbot => "OpenMausBot",
-            Self::Openbot => "OpenBot",
-            Self::Openclaw => "OpenClaw",
-            Self::Other => "Custom MCP Bot",
-        }
-    }
-
-    pub fn display_name(self, name: &str) -> String {
-        match (self, name) {
-            (Self::Dots, "dots") => "OpenAI Dots".into(),
-            (Self::Duet, "duet") => "Claude Duet".into(),
-            (Self::Grok, "grok") => "Grok Bot".into(),
-            (Self::Other, _) => name.to_string(),
-            (kind, _) if Self::from_name(name) == kind => kind.label().into(),
-            (kind, _) => format!("{} ({name})", kind.label()),
-        }
-    }
-
-    pub fn push_summary(self) -> &'static str {
-        match self {
-            Self::Dots => "MCP Events webhook push supported",
-            Self::Duet => "poll only (no documented push from Anthropic)",
-            Self::Grok => "optional Grok Bot routine webhook push",
-            Self::Hermes | Self::Mausbot | Self::Openbot | Self::Openclaw => {
-                "on this computer, checks for replies itself"
-            }
-            Self::Muse | Self::Manus => "checks for replies itself",
-            Self::Other => "MCP Events webhook push or polling",
-        }
-    }
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OAuthTokenRecord {
@@ -126,7 +38,7 @@ pub struct OAuthTokenRecord {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BotRecord {
     pub name: String,
-    pub kind: BotKind,
+    pub kind: String,
     pub display_name: String,
     pub session_id: String,
     pub token_hash: String,
@@ -141,6 +53,8 @@ pub struct BotRecord {
     pub webhook_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub webhook_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook_secret: Option<String>,
     pub created_at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_seen_at: Option<u64>,
@@ -365,6 +279,12 @@ pub fn hmac_sha256_b64(key: &[u8], payload: &[u8]) -> anyhow::Result<String> {
     Ok(B64_STD.encode(mac.finalize().into_bytes()))
 }
 
+pub fn hmac_sha256_hex(key: &[u8], payload: &[u8]) -> anyhow::Result<String> {
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).map_err(|e| anyhow!("invalid hmac key: {e}"))?;
+    mac.update(payload);
+    Ok(mac.finalize().into_bytes().iter().map(|b| format!("{b:02x}")).collect())
+}
+
 pub fn decode_whsec(secret: &str) -> anyhow::Result<Vec<u8>> {
     let body = secret.strip_prefix("whsec_").ok_or_else(|| anyhow!("signing secret must start with whsec_"))?;
     let decoded = B64_STD
@@ -460,6 +380,23 @@ pub fn save_queue(home: &Path, state: &QueueState) -> anyhow::Result<()> {
     save_json(&bots_dir(home).join("queue.json"), &trimmed)
 }
 
+pub fn lock(home: &Path, name: &str) -> anyhow::Result<std::fs::File> {
+    let dir = bots_dir(home);
+    ensure_private_dir(&dir)?;
+    let path = dir.join(format!("{name}.lock"));
+    let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path)?;
+    file.lock().with_context(|| format!("lock {}", path.display()))?;
+    Ok(file)
+}
+
+pub fn update_queue<T>(home: &Path, change: impl FnOnce(&mut QueueState) -> anyhow::Result<T>) -> anyhow::Result<T> {
+    let _lock = lock(home, "queue.json")?;
+    let mut queue = load_queue(home)?;
+    let out = change(&mut queue)?;
+    save_queue(home, &queue)?;
+    Ok(out)
+}
+
 pub fn load_subscriptions(home: &Path) -> anyhow::Result<SubscriptionsState> {
     load_json(&bots_dir(home).join("subscriptions.json"))
 }
@@ -483,12 +420,24 @@ pub struct CreatedBot {
     pub raw_client_secret: String,
 }
 
-pub fn add_bot(home: &Path, raw_name: &str, kind_override: Option<BotKind>) -> anyhow::Result<CreatedBot> {
+pub fn add_bot(home: &Path, raw_name: &str, kind_override: Option<&str>) -> anyhow::Result<CreatedBot> {
     let name = validate_bot_name(raw_name)?;
     let mut cfg = load_config(home)?;
     ensure!(!cfg.bots.contains_key(&name), "bot '{name}' already exists; remove or rotate it first");
-    let kind = kind_override.unwrap_or_else(|| BotKind::from_name(&name));
-    let display_name = kind.display_name(&name);
+    let named = presets::find(home, &name);
+    let preset = match kind_override {
+        Some(id) => Some(presets::find(home, id).ok_or_else(|| {
+            let known: Vec<String> = presets::all(home).into_iter().map(|p| p.id).collect();
+            anyhow!("There is no kind called '{id}'. The known kinds are {}.", known.join(", "))
+        })?),
+        None => named.clone(),
+    };
+    let kind = preset.as_ref().map_or_else(|| presets::OTHER.to_string(), |p| p.id.clone());
+    let display_name = match &preset {
+        Some(p) if p.id != presets::OTHER && named.as_ref().is_some_and(|n| n.id == p.id) => p.name.clone(),
+        Some(p) if p.id != presets::OTHER => format!("{} ({name})", p.name),
+        _ => name.clone(),
+    };
     let session_id = format!("bot-{name}-{}", random_hex(4)?);
     let raw_token = random_token("gbot_", 32)?;
     let raw_pairing_code = random_token("pair_", 12)?;
@@ -507,6 +456,7 @@ pub fn add_bot(home: &Path, raw_name: &str, kind_override: Option<BotKind>) -> a
         oauth_tokens: Vec::new(),
         webhook_url: None,
         webhook_token: None,
+        webhook_secret: None,
         created_at: now_secs(),
         last_seen_at: None,
     };
@@ -561,6 +511,7 @@ pub fn remove_bot(home: &Path, raw_name: &str) -> anyhow::Result<BotRecord> {
         p.approved_bot.as_deref() != Some(name.as_str()) && p.bot_hint.as_deref() != Some(name.as_str())
     });
     save_oauth(home, &oauth)?;
+    asks::forget(home, &name)?;
 
     Ok(removed)
 }

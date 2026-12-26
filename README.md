@@ -176,6 +176,48 @@ Claude Desktop / Cursor-style config:
 }
 ```
 
+## Bots
+
+Other AI assistants can message Gray, and Gray can ask them questions. Any
+bot that speaks MCP over HTTP works.
+
+**Adding.** `gray bots add NAME` accepts any name and prints how to connect
+the bot. A known name such as `hermes` or `dots` picks its setup steps;
+`--kind ID` picks them for a bot with another name. A bot on this computer
+connects to `http://127.0.0.1:7865/mcp`. An online bot needs a public https
+address, which you provide with your own tunnel and save with
+`gray bots url`. `gray bots setup NAME` shows the steps again.
+
+**Presets.** Add your own kinds in `~/.gray/bots/presets.json`, a list that
+is merged over the built-in one by `id`:
+
+```json
+[{"id": "mybot", "name": "My Bot", "aliases": ["mb"], "place": "computer",
+  "wake": "webhook",
+  "steps": "Add the server {url} with the token {token}.",
+  "wake_steps": "Run gray bots webhook {name} URL --secret SECRET."}]
+```
+
+`place` is `computer` or `online` and `wake` is `events`, `webhook` or
+`checks`. The steps may use `{url}`, `{token}`, `{code}` and `{name}`.
+
+**Asking.** In a session, Gray has `bots_list`, `bots_ask` and `bots_read`.
+The bot answers with `bot_answer`, and only for questions asked of it.
+Answers are passed to the model as untrusted data and never start a turn.
+`gray bots webhook NAME URL` lets Gray wake a bot; the address may be public
+https or http on this computer, with `--token` for a Bearer header and
+`--secret` for an `X-Hub-Signature-256` signature of the body.
+
+**Approving.** Every message a bot sends waits for you: `gray bots approvals`,
+then `gray bots approve ID` or `deny ID`, or the Bots page. There is no
+automatic approval. If your Gray gateway has an owner chat, you also get a
+short note there, about a minute later, saying which bot is waiting.
+
+**Always on.** `gray bots start` installs a user service (runit in
+`~/.config/service`, otherwise a systemd user unit) that runs
+`gray bots serve`, and `gray bots stop` removes it. Without either, the
+server runs in the background until the computer restarts.
+
 ## Limitations
 
 Non-goals for v1:

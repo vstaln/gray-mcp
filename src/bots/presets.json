@@ -1,6 +1,7 @@
 [
   {"id": "hermes", "name": "Hermes Agent", "aliases": ["hermes-agent"], "place": "computer", "wake": "webhook",
-   "steps": "Run `hermes mcp add gray --url {url}`, say yes when it asks about authentication, and paste this token: {token}\nThen start a new Hermes chat or run /reload mcp."},
+   "steps": "Run `hermes mcp add gray --url {url}`, say yes when it asks about authentication, and paste this token: {token}\nThen start a new Hermes chat or run /reload mcp.",
+   "wake_steps": "To let Gray wake Hermes, turn on its webhook platform with `hermes gateway setup`, then run `hermes webhook subscribe gray-{name} --prompt \"{message}\"`. It prints a URL and a secret. Give both to Gray with `gray bots webhook {name} URL --secret SECRET`."},
   {"id": "openclaw", "name": "OpenClaw", "aliases": [], "place": "computer", "wake": "checks",
    "steps": "Run `openclaw mcp add gray --url {url} --transport streamable-http --header \"Authorization=Bearer {token}\"`"},
   {"id": "mausbot", "name": "OpenMausBot", "aliases": ["openmausbot", "openmaus", "maus"], "place": "computer", "wake": "checks",
