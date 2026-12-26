@@ -34,6 +34,8 @@ pub struct Preset {
     #[serde(default)]
     pub wake_steps: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub program: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub connect: Vec<Vec<String>>,

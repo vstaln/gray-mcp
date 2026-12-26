@@ -343,6 +343,8 @@ fn render_main(home: &Path) -> anyhow::Result<Value> {
             };
             json!({
                 "id": format!("bot-{}", bot.name),
+                "logo": logo(preset.as_ref()),
+                "icon": "bot",
                 "title": bot.display_name,
                 "detail": detail,
                 "tone": if warn { "warn" } else { "" },
@@ -416,6 +418,10 @@ fn render_main(home: &Path) -> anyhow::Result<Value> {
     Ok(page)
 }
 
+fn logo(preset: Option<&Preset>) -> Option<String> {
+    preset.and_then(|p| p.logo.clone())
+}
+
 fn offer_row(cfg: &BotsConfig, p: &Preset, found: &Found) -> Value {
     let blocked = needs_address(cfg, p);
     let detail = match p.place {
@@ -433,7 +439,8 @@ fn offer_row(cfg: &BotsConfig, p: &Preset, found: &Found) -> Value {
     } else {
         json!({"label": "Connect", "argv": ["bots", "page", "add", p.id]})
     };
-    json!({"id": format!("add-{}", p.id), "title": p.name, "detail": detail, "actions": [action]})
+    let icon = if p.id == OTHER { "plus" } else { "bot" };
+    json!({"id": format!("add-{}", p.id), "logo": logo(Some(p)), "icon": icon, "title": p.name, "detail": detail, "actions": [action]})
 }
 
 fn connect_button(label: &str, name: &str, title: &str, primary: bool) -> Value {
@@ -683,6 +690,8 @@ fn waiting_rows(home: &Path, cfg: &BotsConfig, queue: &[BotRequest], only: Optio
         let from = cfg.bots.get(&r.bot).map_or(r.bot.as_str(), |b| b.display_name.as_str());
         rows.push(json!({
             "id": format!("req-{}", r.id),
+            "logo": cfg.bots.get(&r.bot).and_then(|b| logo(presets::of(home, b).as_ref())),
+            "icon": "message",
             "title": format!("Message from {from}"),
             "detail": format!("Sent {}, request {}", ago(r.created_at, now), r.id),
             "text": literal_block(&r.text),
@@ -722,6 +731,7 @@ fn waiting_rows(home: &Path, cfg: &BotsConfig, queue: &[BotRequest], only: Optio
         actions.push(json!({"label": "Deny", "argv": ["bots", "page", "deny-auth", p.id]}));
         rows.push(json!({
             "id": format!("auth-{}", p.id),
+            "icon": "globe",
             "title": format!("Sign-in from {host}"),
             "detail": format!("Asked {}. Approve it only if you just started it.", ago(p.created_at, now)),
             "text": literal_block(&signin(cfg, p)),
