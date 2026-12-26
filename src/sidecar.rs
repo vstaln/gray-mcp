@@ -102,6 +102,7 @@ pub async fn handle(req: &Value, hub: &Arc<Hub>, io: &Io, cwd: &Path) -> Option<
         "plugin/tools" => {
             let mut tools = hub.tools();
             tools.push(crate::doctor::tool_def());
+            tools.extend(crate::bots::tools::defs());
             Some(json!({"tools": tools}))
         }
         "tool/call" => {
@@ -116,6 +117,8 @@ pub async fn handle(req: &Value, hub: &Arc<Hub>, io: &Io, cwd: &Path) -> Option<
                     .map(PathBuf::from)
                     .unwrap_or_else(|| cwd.to_path_buf());
                 Some(crate::doctor::call(&args, &cwd).await)
+            } else if let Some(out) = crate::bots::tools::call(name, &args).await {
+                Some(out)
             } else if name == crate::slim::SCHEMA_TOOL {
                 Some(hub.schema(&args))
             } else {
@@ -123,11 +126,18 @@ pub async fn handle(req: &Value, hub: &Arc<Hub>, io: &Io, cwd: &Path) -> Option<
             }
         }
         "command/run" => {
+            let cmd_name = params.get("command").and_then(Value::as_str).unwrap_or("").trim_start_matches('/');
             let argv: Vec<String> = params
                 .get("argv")
                 .and_then(Value::as_array)
                 .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
                 .unwrap_or_default();
+            if cmd_name == "bots" {
+                return Some(json!({"text": crate::bots::cli::run_slash(&argv).await}));
+            }
+            if argv.first().map(String::as_str) == Some("bots") {
+                return Some(json!({"text": crate::bots::cli::run_slash(&argv[1..]).await}));
+            }
             let cwd = params
                 .get("session")
                 .and_then(|s| s.get("cwd"))

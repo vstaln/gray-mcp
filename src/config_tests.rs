@@ -35,12 +35,12 @@ fn parse_rejects_both_and_neither() {
 #[test]
 fn parse_clamps_timeout() {
     let (s, _) = one(
-        r#"{"mcpServers":{"a":{"command":"c","timeout":0},"b":{"command":"c","timeout":1000},"c":{"command":"c"}}}"#,
+        r#"{"mcpServers":{"a":{"command":"c","timeout":0},"b":{"command":"c","timeout":5000},"c":{"command":"c"}}}"#,
     );
     let by = |n: &str| s.iter().find(|e| e.name == n).unwrap().timeout;
     assert_eq!(by("a"), Duration::from_secs(1));
-    assert_eq!(by("b"), Duration::from_secs(300));
-    assert_eq!(by("c"), Duration::from_secs(120));
+    assert_eq!(by("b"), Duration::from_secs(3600));
+    assert_eq!(by("c"), Duration::from_secs(3600));
 }
 
 #[test]

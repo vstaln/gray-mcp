@@ -81,7 +81,7 @@ Code's `mcp.json`:
 - `env_file` (stdio only): path to a `KEY=VAL` dotenv-style file merged
   into the spawned process environment — secrets live in the file, not in
   this JSON. `env` keys win on conflicts; `~` expands to `$HOME`.
-- `timeout`: seconds per call, default 120, clamped to 1–300.
+- `timeout`: seconds per call, default 3600, clamped to 1–3600.
 - `disabled`: keep the entry, never connect.
 - `${VAR}` expands from the environment in `command`, `args`, `env`
   values, `env_file`, `url` and `headers` values. An unset variable invalidates that
@@ -175,6 +175,65 @@ Claude Desktop / Cursor-style config:
   }
 }
 ```
+
+## Bots
+
+Other AI assistants can message Gray, and Gray can ask them questions. Any
+bot that speaks MCP over HTTP works.
+
+**Adding.** `gray bots add NAME` accepts any name and prints how to connect
+the bot. A known name such as `hermes` or `dots` picks its setup steps;
+`--kind ID` picks them for a bot with another name. A bot on this computer
+connects to `http://127.0.0.1:7865/mcp`. An online bot needs a public https
+address. Connect opens one with `tailscale funnel` when Tailscale is running,
+otherwise with `cloudflared`. A cloudflared address closes with the bot
+server and changes each time it starts, and online bots must then be
+connected again. `gray bots url` saves an address of your own instead.
+`gray bots setup NAME` shows the steps again.
+
+**Signing in.** When an online bot signs in, its browser page shows a number
+and the Bots page asks you to allow it. Press Allow only if the numbers
+match; the browser then continues by itself. `gray bots pair NAME` still
+makes a pairing code for use on a browser away from this computer.
+
+**Presets.** Add your own kinds in `~/.gray/bots/presets.json`, a list that
+is merged over the built-in one by `id`:
+
+```json
+[{"id": "mybot", "name": "My Bot", "aliases": ["mb"], "place": "computer",
+  "wake": "webhook",
+  "steps": "Add the server {url} with the token {token}.",
+  "wake_steps": "Run gray bots webhook {name} URL --secret SECRET."}]
+```
+
+`place` is `computer` or `online` and `wake` is `events`, `webhook` or
+`checks`. The steps may use `{url}`, `{token}`, `{code}` and `{name}`.
+
+**One click.** `gray bots connect NAME` adds the bot, starts the server and,
+for Hermes and OpenClaw, runs the bot's own setup commands. For an online bot
+it copies Gray's public address and opens the bot's website. A preset may add
+`program`, `before`, `connect` (lists of arguments, never a shell), `input`
+(what each `connect` command reads), `connect_wake`, `calls_in`, `open`,
+`hosts` (other sites the bot signs in from), `paste` (where the address goes)
+and `copy` (a line to copy in place of the steps), using `{url}`, `{token}`, `{name}`, `{secret}` and `{wake_url}`.
+
+**Asking.** In a session, Gray has `bots_list`, `bots_ask` and `bots_read`.
+The bot answers with `bot_answer`, and only for questions asked of it.
+Answers are passed to the model as untrusted data and never start a turn.
+`gray bots webhook NAME URL` lets Gray wake a bot; the address may be public
+https or http on this computer, with `--token` for a Bearer header and
+`--secret` for an `X-Webhook-Signature-V2` signature of `X-Webhook-Timestamp`, a full
+stop and the body.
+
+**Approving.** Every message a bot sends waits for you: `gray bots approvals`,
+then `gray bots approve ID` or `deny ID`, or the Bots page. There is no
+automatic approval. If your Gray gateway has an owner chat, you also get a
+short note there, about a minute later, saying which bot is waiting.
+
+**Always on.** `gray bots start` installs a user service (runit in
+`~/.config/service`, otherwise a systemd user unit) that runs
+`gray bots serve`, and `gray bots stop` removes it. Without either, the
+server runs in the background until the computer restarts.
 
 ## Limitations
 

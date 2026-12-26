@@ -6,7 +6,7 @@ fn manifest_has_required_shape() {
     assert_eq!(m["name"], "mcp");
     assert_eq!(m["protocol"], "1.3");
     assert_eq!(m["tools"], serde_json::json!([]));
-    assert_eq!(m["commands"], serde_json::json!(["/mcp"]));
+    assert_eq!(m["commands"], serde_json::json!(["/mcp", "/bots"]));
     let caps = m["capabilities"].as_array().unwrap();
     assert!(caps.contains(&serde_json::json!("host.ask")));
     let comp: Vec<&str> = m["completion"].as_array().unwrap().iter().map(|e| e["arg"].as_str().unwrap()).collect();

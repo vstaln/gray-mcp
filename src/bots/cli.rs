@@ -1,0 +1,555 @@
+use std::io::{IsTerminal, Write};
+use std::path::Path;
+
+use anyhow::{Context, anyhow, ensure};
+use clap::Subcommand;
+use url::Url;
+
+use crate::bots::connect;
+use crate::bots::deliver::{push_reply_to_bot, run_bot_turn, webhook_client};
+use crate::bots::http;
+use crate::bots::page;
+use crate::bots::presets;
+use crate::bots::service;
+use crate::bots::setup::{effective_public_url, format_add_instructions, format_setup_instructions, tunnel_commands};
+use crate::bots::store::{
+    BotsConfig, PAIRING_TTL_SECS, PendingAuth, RequestStatus, add_bot, append_session_message, ensure_bot_session,
+    load_config, load_oauth, load_queue, load_subscriptions, new_pairing_code, now_secs, remove_bot, rotate_bot,
+    update_config, update_oauth, update_queue, validate_bot_name, visible_text,
+};
+
+#[derive(Subcommand, Debug)]
+pub enum BotsCmd {
+    #[command(about = "Add a bot under any name and show how to connect it")]
+    Add {
+        #[arg(help = "A short name for the bot")]
+        name: String,
+        #[arg(long, help = "Use the setup steps of a known kind, such as hermes")]
+        kind: Option<String>,
+        #[arg(long, help = "Change the port the bot server uses")]
+        port: Option<u16>,
+    },
+    #[command(about = "List your bots")]
+    List,
+    #[command(about = "Remove a bot and take away its access")]
+    Remove {
+        #[arg(help = "The bot's name")]
+        name: String,
+    },
+    #[command(about = "Give a bot a new token and cancel the old one")]
+    Rotate {
+        #[arg(help = "The bot's name")]
+        name: String,
+    },
+    #[command(about = "Show how to connect a bot")]
+    Setup {
+        #[arg(help = "The bot's name")]
+        name: String,
+    },
+    #[command(about = "Show or save the public address for online bots")]
+    Url {
+        #[arg(help = "An https address that leads to this computer")]
+        url: Option<String>,
+        #[arg(long, help = "Forget the saved address")]
+        clear: bool,
+    },
+    #[command(about = "Make a new one-time pairing code")]
+    Pair {
+        #[arg(help = "The bot's name")]
+        name: String,
+    },
+    #[command(about = "Set the address Gray calls to wake a bot")]
+    Webhook {
+        #[arg(help = "The bot's name")]
+        name: String,
+        #[arg(help = "A public https address, or an http address on this computer")]
+        url: Option<String>,
+        #[arg(long, help = "Token sent in the Authorization header")]
+        token: Option<String>,
+        #[arg(long, help = "Secret used to sign what Gray sends")]
+        secret: Option<String>,
+        #[arg(long, help = "Stop waking this bot")]
+        clear: bool,
+    },
+    #[command(about = "Connect a bot in one step")]
+    Connect {
+        #[arg(help = "The bot's name, for example hermes")]
+        name: String,
+    },
+    #[command(about = "Start the bot server and keep it running")]
+    Start,
+    #[command(about = "Stop the bot server and keep it stopped")]
+    Stop,
+    #[command(about = "Run the bot server in this terminal")]
+    Serve {
+        #[arg(long, help = "Port to listen on")]
+        port: Option<u16>,
+        #[arg(long, help = "Public address to use for this run")]
+        public_url: Option<String>,
+    },
+    #[command(about = "Show what is waiting for your approval")]
+    Approvals,
+    #[command(about = "Approve one message from a bot")]
+    Approve {
+        #[arg(help = "The id shown by approvals")]
+        request_id: String,
+    },
+    #[command(about = "Turn down one message from a bot")]
+    Deny {
+        #[arg(help = "The id shown by approvals")]
+        request_id: String,
+    },
+    #[command(about = "Approve a bot's sign-in")]
+    ApproveAuth {
+        #[arg(help = "The id shown by approvals")]
+        auth_id: String,
+        #[arg(help = "The bot to sign in as")]
+        bot: Option<String>,
+        #[arg(long, help = "Do not ask to confirm")]
+        yes: bool,
+    },
+    #[command(about = "Turn down a bot's sign-in")]
+    DenyAuth {
+        #[arg(help = "The id shown by approvals")]
+        auth_id: String,
+    },
+    #[command(about = "Send a message to a bot")]
+    Send {
+        #[arg(help = "The bot's name")]
+        name: String,
+        #[arg(required = true, trailing_var_arg = true, help = "The message")]
+        message: Vec<String>,
+    },
+    #[command(about = "Used by the Bots page", hide = true)]
+    Page {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+}
+
+pub async fn run(cmd: BotsCmd) -> anyhow::Result<()> {
+    let home = crate::gray_home()?;
+    match cmd {
+        BotsCmd::Add { name, kind, port } => {
+            if let Some(p) = port {
+                update_config(&home, |cfg| {
+                    cfg.port = p;
+                    Ok(())
+                })?;
+            }
+            let created = add_bot(&home, &name, kind.as_deref())?;
+            let cfg = load_config(&home)?;
+            print!(
+                "{}",
+                format_add_instructions(
+                    &cfg,
+                    &created.record,
+                    &created.raw_token,
+                    &created.raw_pairing_code,
+                    &created.raw_client_secret,
+                )
+            );
+        }
+        BotsCmd::List => {
+            print!("{}", format_list(&home)?);
+        }
+        BotsCmd::Remove { name } => {
+            let removed = remove_bot(&home, &name)?;
+            println!(
+                "Removed bot '{}' ({}). All static tokens, OAuth tokens, and event subscriptions were revoked immediately.",
+                removed.name, removed.display_name
+            );
+        }
+        BotsCmd::Rotate { name } => {
+            let rotated = rotate_bot(&home, &name)?;
+            let cfg = load_config(&home)?;
+            println!(
+                "Rotated credentials for '{}' (previous tokens and OAuth sessions revoked).\n",
+                rotated.record.name
+            );
+            print!(
+                "{}",
+                format_add_instructions(
+                    &cfg,
+                    &rotated.record,
+                    &rotated.raw_token,
+                    &rotated.raw_pairing_code,
+                    &rotated.raw_client_secret,
+                )
+            );
+        }
+        BotsCmd::Setup { name } => {
+            let name = validate_bot_name(&name)?;
+            let cfg = load_config(&home)?;
+            let bot = cfg.bots.get(&name).ok_or_else(|| anyhow!("no bot named '{name}'"))?;
+            print!("{}", format_setup_instructions(&cfg, bot));
+        }
+        BotsCmd::Url { url, clear } => {
+            let cfg = load_config(&home)?;
+            if clear {
+                update_config(&home, |cfg| {
+                    cfg.public_url = None;
+                    cfg.tunnel = false;
+                    Ok(())
+                })?;
+                println!("Cleared configured public URL.");
+                return Ok(());
+            }
+            match url {
+                Some(raw) => {
+                    let parsed = Url::parse(raw.trim()).context("invalid URL")?;
+                    ensure!(parsed.scheme() == "https", "public URL must use https://");
+                    ensure!(parsed.host_str().is_some(), "public URL must include a host");
+                    let clean = raw.trim().trim_end_matches('/').to_string();
+                    update_config(&home, |cfg| {
+                        cfg.public_url = Some(clean.clone());
+                        Ok(())
+                    })?;
+                    println!("Saved public HTTPS URL: {clean}");
+                    println!("MCP endpoint URL: {clean}/mcp");
+                }
+                None => {
+                    let (effective, known) = effective_public_url(&cfg);
+                    let (funnel, cf) = tunnel_commands(cfg.port);
+                    println!("Endpoint URL: {effective}/mcp{}", if known { "" } else { " (not configured yet)" });
+                    println!("Preferred tunnel: {funnel}");
+                    println!("Alternative:      {cf}");
+                }
+            }
+        }
+        BotsCmd::Pair { name } => {
+            let (bot, code) = new_pairing_code(&home, &name)?;
+            println!(
+                "Pairing code for '{}': {code}\nIt works once and expires in {} minutes. Any earlier code for this bot no longer works.",
+                bot.name,
+                PAIRING_TTL_SECS / 60
+            );
+        }
+        BotsCmd::Webhook { name, url, token, secret, clear } => {
+            let name = validate_bot_name(&name)?;
+            if let Some(raw) = url.as_deref().filter(|_| !clear) {
+                webhook_client(raw).await?;
+            }
+            if !clear && url.is_none() {
+                return Err(anyhow!("Give the address that wakes the bot, or use --clear."));
+            }
+            update_config(&home, |cfg| {
+                let bot = cfg.bots.get_mut(&name).ok_or_else(|| anyhow!("no bot named '{name}'"))?;
+                bot.webhook_url = url.filter(|_| !clear);
+                bot.webhook_token = token.filter(|t| !clear && !t.is_empty());
+                bot.webhook_secret = secret.filter(|t| !clear && !t.is_empty());
+                Ok(())
+            })?;
+            if clear {
+                println!("Gray no longer wakes '{name}'.");
+            } else {
+                println!("Saved. Gray will now wake '{name}' when it has something for it.");
+            }
+        }
+        BotsCmd::Connect { name } => println!("{}", connect::connect(&home, &name)?),
+        BotsCmd::Start => println!("{}", service::start(&home)?),
+        BotsCmd::Stop => println!("{}", service::stop(&home)?),
+        BotsCmd::Serve { port, public_url } => {
+            let mut cfg = load_config(&home)?;
+            let effective_port = port.unwrap_or(cfg.port);
+            if cfg.port != effective_port {
+                cfg.port = effective_port;
+                let _ = update_config(&home, |cfg| {
+                    cfg.port = effective_port;
+                    Ok(())
+                });
+            }
+            http::serve(home, effective_port, public_url).await?;
+        }
+        BotsCmd::Approvals => {
+            print!("{}", format_approvals(&home)?);
+        }
+        BotsCmd::Approve { request_id } => {
+            let out = approve_request(&home, &request_id).await?;
+            println!("{out}");
+        }
+        BotsCmd::Deny { request_id } => {
+            let out = deny_request(&home, &request_id)?;
+            println!("{out}");
+        }
+        BotsCmd::ApproveAuth { auth_id, bot, yes } => {
+            let cfg = load_config(&home)?;
+            let oauth = load_oauth(&home)?;
+            let pending = oauth.pending.get(&auth_id).ok_or_else(|| anyhow!("no pending OAuth request '{auth_id}'"))?;
+            let bot = bot.or_else(|| pending.bot_hint.clone()).ok_or_else(|| {
+                anyhow!("this sign-in did not ask for a bot; name one: gray bots approve-auth {auth_id} <bot>")
+            })?;
+            println!("{}\nApproving gives it access as: {bot}", describe_auth(&cfg, pending));
+            if !yes {
+                ensure!(
+                    std::io::stdin().is_terminal(),
+                    "not approved; run this in a terminal to confirm, or add --yes"
+                );
+                print!("Approve this sign-in? [y/N] ");
+                std::io::stdout().flush()?;
+                let mut answer = String::new();
+                std::io::stdin().read_line(&mut answer)?;
+                ensure!(matches!(answer.trim(), "y" | "Y" | "yes"), "not approved");
+            }
+            println!("{}", approve_oauth_request(&home, &auth_id, &bot)?);
+        }
+        BotsCmd::DenyAuth { auth_id } => {
+            let out = deny_oauth_request(&home, &auth_id)?;
+            println!("{out}");
+        }
+        BotsCmd::Send { name, message } => {
+            let text = message.join(" ");
+            let out = send_outbound_message(&home, &name, &text).await?;
+            println!("{out}");
+        }
+        BotsCmd::Page { args } => {
+            page::run(&home, &args).await?;
+        }
+    }
+    Ok(())
+}
+
+pub fn format_list(home: &Path) -> anyhow::Result<String> {
+    let cfg = load_config(home)?;
+    if cfg.bots.is_empty() {
+        return Ok("No bots yet. Add one by name, for example `gray bots add hermes` or `gray bots add dots`.\n".into());
+    }
+    let queue = load_queue(home).unwrap_or_default();
+    let subs = load_subscriptions(home).unwrap_or_default();
+    let now = now_secs();
+    let mut out = String::new();
+    for bot in cfg.bots.values() {
+        let pending = queue.requests.iter().filter(|r| r.bot == bot.name && r.status == RequestStatus::Pending).count();
+        let wake = if subs.items.values().any(|s| s.bot == bot.name && s.expires_at > now) {
+            "is told about new messages"
+        } else if bot.webhook_url.is_some() {
+            "is woken by Gray"
+        } else {
+            presets::wake_summary(home, bot)
+        };
+        let seen = if bot.last_seen_at.is_some() { "has connected" } else { "has not connected yet" };
+        out.push_str(&format!(
+            "{} ({}): {seen}, {wake}, {pending} waiting for approval.\n",
+            bot.name,
+            presets::label(home, bot)
+        ));
+    }
+    Ok(out)
+}
+
+pub fn redirect_host(p: &PendingAuth) -> String {
+    Url::parse(&p.redirect_uri)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| u.port().map_or_else(|| h.to_string(), |n| format!("{h}:{n}"))))
+        .unwrap_or_else(|| "unknown".into())
+}
+
+pub fn describe_auth(cfg: &BotsConfig, p: &PendingAuth) -> String {
+    let one_line = |s: &str| visible_text(&s.replace(['\n', '\t'], " "));
+    let bot = match p.bot_hint.as_deref() {
+        Some(name) => cfg.bots.get(name).map_or_else(|| name.to_string(), |b| format!("{} ({name})", b.display_name)),
+        None => "none named".into(),
+    };
+    format!(
+        "Number:        {} (must match the page in your browser)\nClient name:   {} (chosen by the caller, not verified)\nClient id:     {}\nRedirect host: {}\nRequested bot: {bot}\nScope:         {}",
+        p.number(),
+        one_line(p.client_name.as_deref().unwrap_or("none given")),
+        one_line(&p.client_id),
+        redirect_host(p),
+        one_line(&p.scope),
+    )
+}
+
+pub fn format_approvals(home: &Path) -> anyhow::Result<String> {
+    let cfg = load_config(home)?;
+    let queue = load_queue(home)?;
+    let oauth = load_oauth(home)?;
+    let now = now_secs();
+    let pending_msgs: Vec<_> = queue.requests.iter().filter(|r| r.status == RequestStatus::Pending).collect();
+    let pending_auth: Vec<_> = oauth
+        .pending
+        .values()
+        .filter(|p| !p.used && !p.denied && p.approved_bot.is_none() && p.expires_at > now)
+        .collect();
+    if pending_msgs.is_empty() && pending_auth.is_empty() {
+        return Ok("Nothing is waiting for your approval.\n".into());
+    }
+    let mut out = String::new();
+    if !pending_msgs.is_empty() {
+        out.push_str("Messages from bots:\n");
+        for r in pending_msgs {
+            out.push_str(&format!("  {}  [{}]  full message:\n", r.id, r.bot));
+            for line in visible_text(&r.text).lines() {
+                out.push_str(&format!("    | {line}\n"));
+            }
+            out.push_str(&format!("    approve: gray bots approve {}   |   deny: gray bots deny {}\n", r.id, r.id));
+        }
+    }
+    if !pending_auth.is_empty() {
+        out.push_str("Sign-ins:\n");
+        for p in pending_auth {
+            let hint = p.bot_hint.as_deref().unwrap_or("<bot>");
+            out.push_str(&format!("  {}\n", p.id));
+            for line in describe_auth(&cfg, p).lines() {
+                out.push_str(&format!("    | {line}\n"));
+            }
+            out.push_str(&format!(
+                "    approve: gray bots approve-auth {} {hint}   |   deny: gray bots deny-auth {}\n",
+                p.id, p.id
+            ));
+        }
+    }
+    Ok(out)
+}
+
+pub async fn approve_request(home: &Path, request_id: &str) -> anyhow::Result<String> {
+    let (bot, text) = update_queue(home, |queue| {
+        let item = queue
+            .requests
+            .iter_mut()
+            .find(|r| r.id == request_id)
+            .ok_or_else(|| anyhow!("no request with id '{request_id}'"))?;
+        ensure!(item.status == RequestStatus::Pending, "request '{request_id}' is not pending");
+        let cfg = load_config(home)?;
+        let bot = cfg.bots.get(&item.bot).cloned().ok_or_else(|| anyhow!("bot '{}' no longer exists", item.bot))?;
+        item.status = RequestStatus::Running;
+        item.updated_at = now_secs();
+        Ok((bot, item.text.clone()))
+    })?;
+
+    let outcome = run_bot_turn(home, &bot, &text).await;
+    update_queue(home, |queue| {
+        let item = queue
+            .requests
+            .iter_mut()
+            .find(|r| r.id == request_id)
+            .ok_or_else(|| anyhow!("request '{request_id}' vanished during execution"))?;
+        match &outcome {
+            Ok(reply) => {
+                item.status = RequestStatus::Done;
+                item.reply = Some(reply.clone());
+                item.error = None;
+            }
+            Err(e) => {
+                item.status = RequestStatus::Failed;
+                item.error = Some(e.to_string());
+            }
+        }
+        item.updated_at = now_secs();
+        Ok(())
+    })?;
+    let reply = outcome.map_err(|e| anyhow!("request {request_id} failed: {e}"))?;
+    let notes = push_reply_to_bot(home, &bot, &reply).await;
+    let push_note = if notes.is_empty() {
+        format!("Reply stored in '{}' chat ({}).", bot.display_name, bot.session_id)
+    } else {
+        format!("Reply stored in '{}' chat ({}); {}.", bot.display_name, bot.session_id, notes.join("; "))
+    };
+    Ok(format!("Approved {request_id} for '{}'.\n{push_note}\n\n{reply}", bot.name))
+}
+
+pub fn deny_request(home: &Path, request_id: &str) -> anyhow::Result<String> {
+    let bot = update_queue(home, |queue| {
+        let item = queue
+            .requests
+            .iter_mut()
+            .find(|r| r.id == request_id)
+            .ok_or_else(|| anyhow!("no request with id '{request_id}'"))?;
+        ensure!(item.status == RequestStatus::Pending, "request '{request_id}' is not pending");
+        item.status = RequestStatus::Denied;
+        item.updated_at = now_secs();
+        Ok(item.bot.clone())
+    })?;
+    Ok(format!("Denied request {request_id} from '{bot}'."))
+}
+
+pub fn approve_oauth_request(home: &Path, auth_id: &str, raw_bot: &str) -> anyhow::Result<String> {
+    let bot_name = validate_bot_name(raw_bot)?;
+    let cfg = load_config(home)?;
+    ensure!(cfg.bots.contains_key(&bot_name), "no bot named '{bot_name}'");
+    update_oauth(home, |oauth| {
+        let pending = oauth.pending.get_mut(auth_id).ok_or_else(|| anyhow!("no pending OAuth request '{auth_id}'"))?;
+        ensure!(
+            !pending.used && !pending.denied && pending.expires_at > now_secs(),
+            "OAuth request expired or already handled"
+        );
+        pending.approved_bot = Some(bot_name.clone());
+        Ok(())
+    })?;
+    Ok(format!("Approved OAuth login {auth_id} for bot '{bot_name}'. The browser window finishes by itself."))
+}
+
+pub fn deny_oauth_request(home: &Path, auth_id: &str) -> anyhow::Result<String> {
+    update_oauth(home, |oauth| {
+        let pending = oauth.pending.get_mut(auth_id).ok_or_else(|| anyhow!("no pending OAuth request '{auth_id}'"))?;
+        pending.denied = true;
+        Ok(())
+    })?;
+    Ok(format!("Denied OAuth login {auth_id}."))
+}
+
+pub async fn send_outbound_message(home: &Path, raw_name: &str, message: &str) -> anyhow::Result<String> {
+    let name = validate_bot_name(raw_name)?;
+    let trimmed = message.trim();
+    ensure!(!trimmed.is_empty(), "message must not be empty");
+    let cfg = load_config(home)?;
+    let bot = cfg.bots.get(&name).cloned().ok_or_else(|| anyhow!("no bot named '{name}'"))?;
+    ensure_bot_session(home, &bot.session_id, &bot.display_name)?;
+    append_session_message(home, &bot.session_id, "assistant", trimmed)?;
+    let notes = push_reply_to_bot(home, &bot, trimmed).await;
+    if notes.is_empty() {
+        Ok(format!(
+            "Saved message to '{}' ({}). No active push subscription or webhook is configured; the bot will pick it up next time it calls bot_read_replies.",
+            bot.display_name, bot.session_id
+        ))
+    } else {
+        Ok(format!("Saved message to '{}' ({}) and pushed: {}.", bot.display_name, bot.session_id, notes.join("; ")))
+    }
+}
+
+pub async fn run_slash(argv: &[String]) -> String {
+    let home = match crate::gray_home() {
+        Ok(h) => h,
+        Err(e) => return format!("bots: {e}"),
+    };
+    let head = argv.first().map(String::as_str).unwrap_or("");
+    let res: anyhow::Result<String> = match head {
+        "" | "list" => format_list(&home),
+        "approvals" => format_approvals(&home),
+        "approve" => match argv.get(1) {
+            Some(id) => approve_request(&home, id).await,
+            None => Err(anyhow!("usage: /bots approve <id>; /bots approvals shows each waiting message in full")),
+        },
+        "deny" => match argv.get(1) {
+            Some(id) => deny_request(&home, id),
+            None => Err(anyhow!("usage: /bots deny <request_id>")),
+        },
+        "send" if argv.len() >= 3 => {
+            send_outbound_message(&home, &argv[1], &argv[2..].join(" ")).await
+        }
+        "setup" => match argv.get(1) {
+            Some(name) => {
+                let name = match validate_bot_name(name) {
+                    Ok(n) => n,
+                    Err(e) => return format!("bots: {e}"),
+                };
+                match load_config(&home) {
+                    Ok(cfg) => match cfg.bots.get(&name) {
+                        Some(bot) => Ok(format_setup_instructions(&cfg, bot)),
+                        None => Err(anyhow!("no bot named '{name}'")),
+                    },
+                    Err(e) => Err(e),
+                }
+            }
+            None => Err(anyhow!("usage: /bots setup <name>")),
+        },
+        _ => Ok(
+            "Usage: /bots [list | approvals | approve <id> | deny <id> | setup <name> | send <name> <message>]\nRun `gray bots add <hermes|mausbot|dots|duet|grok|name>` or `gray bots serve` in your terminal to manage credentials and start the HTTP server."
+                .into(),
+        ),
+    };
+    match res {
+        Ok(s) => s,
+        Err(e) => format!("bots: {e}"),
+    }
+}

@@ -7,6 +7,7 @@
 
 use std::path::PathBuf;
 
+pub mod bots;
 pub mod cli;
 pub mod client;
 pub mod config;
@@ -25,7 +26,7 @@ pub const PLUGIN_NAME: &str = "mcp";
 /// Wire protocol version (1.3: live tools + media replies; implies 1.1).
 pub const PROTOCOL: &str = "1.3";
 /// Slash commands claimed in the TUI.
-pub const COMMANDS: &[&str] = &["/mcp"];
+pub const COMMANDS: &[&str] = &["/mcp", "/bots"];
 /// Subcommands offered for shell/TUI completion, with the hint each shows.
 pub const COMPLETION: &[(&str, &str)] = &[
     ("list", "list the configured mcp servers"),
@@ -35,6 +36,7 @@ pub const COMPLETION: &[(&str, &str)] = &[
     ("tools", "every tool the servers expose"),
     ("doctor", "why a server or tool is failing"),
     ("serve", "run gray itself as an mcp server"),
+    ("bots", "let other AI assistants message gray"),
 ];
 
 /// The `plugin/manifest` reply. Tools are deliberately empty: the live set
@@ -53,6 +55,7 @@ pub fn manifest() -> serde_json::Value {
             .collect::<Vec<_>>(),
         "capabilities": ["host.ask"],
         "hooks": [],
+        "pages": [crate::bots::page::declared()],
     })
 }
 
