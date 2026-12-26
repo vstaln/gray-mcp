@@ -22,6 +22,7 @@ use crate::bots::asks::{self, AskStatus};
 use crate::bots::deliver::{
     MAX_FETCH_BYTES, build_pinned_client, notify_owner, read_capped, validate_public_https_url, verify_event_callback,
 };
+use crate::bots::presets;
 use crate::bots::setup::detect_tailscale_host;
 use crate::bots::store::{
     BotRecord, BotRequest, BotsConfig, EventSubscription, OAuthClient, OAuthState, OAuthTokenRecord, PendingAuth,
@@ -38,6 +39,8 @@ const MCP_LIMITS: Limits = Limits { class: "mcp", per_client: 60, total: 240 };
 const REGISTER_LIMITS: Limits = Limits { class: "register", per_client: 25, total: 40 };
 const AUTHORIZE_LIMITS: Limits = Limits { class: "authorize", per_client: 25, total: 40 };
 const APPROVE_LIMITS: Limits = Limits { class: "approve", per_client: 25, total: 120 };
+const WAIT_LIMITS: Limits = Limits { class: "wait", per_client: 90, total: 360 };
+const ASKED_WINDOW: u64 = 15 * 60;
 const TOKEN_LIMITS: Limits = Limits { class: "token", per_client: 25, total: 120 };
 const CIMD_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CLIENT_NAME_CHARS: usize = 100;
@@ -102,7 +105,7 @@ impl ServerState {
             "[::1]".to_string(),
             format!("[::1]:{}", self.port),
         ];
-        if let Some(u) = self.public_url_override.as_deref().or(cfg.public_url.as_deref())
+        if let Some(u) = self.public_url_override.as_deref().or(cfg.address())
             && let Ok(parsed) = Url::parse(u)
             && let Some(h) = parsed.host_str()
         {
@@ -141,7 +144,7 @@ impl ServerState {
     }
 
     fn public_origin(&self, cfg: &BotsConfig, headers: &HeaderMap) -> String {
-        if let Some(u) = self.public_url_override.as_deref().or(cfg.public_url.as_deref()) {
+        if let Some(u) = self.public_url_override.as_deref().or(cfg.address()) {
             let trimmed = u.trim().trim_end_matches('/');
             if !trimmed.is_empty() {
                 return trimmed.to_string();
@@ -240,6 +243,7 @@ fn check_content_length(headers: &HeaderMap) -> Result<(), Response> {
 
 pub async fn serve(home: PathBuf, port: u16, public_url: Option<String>) -> anyhow::Result<()> {
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let tunnel_home = public_url.is_none().then(|| home.clone());
     let state = Arc::new(ServerState {
         home,
         port,
@@ -257,6 +261,7 @@ pub async fn serve(home: PathBuf, port: u16, public_url: Option<String>) -> anyh
         .route("/.well-known/openid-configuration", get(auth_server_meta))
         .route("/oauth/register", post(oauth_register))
         .route("/oauth/authorize", get(oauth_authorize_get).post(oauth_authorize_post))
+        .route("/oauth/wait", get(oauth_wait))
         .route("/oauth/token", post(oauth_token))
         .route("/mcp", post(mcp_post).get(mcp_get).delete(mcp_delete))
         .route("/bots/{name}/mcp", post(mcp_post_named).get(mcp_get).delete(mcp_delete))
@@ -265,7 +270,29 @@ pub async fn serve(home: PathBuf, port: u16, public_url: Option<String>) -> anyh
 
     let listener = tokio::net::TcpListener::bind(addr).await.with_context(|| format!("bind {addr}"))?;
     eprintln!("gray bots MCP server listening on http://{addr}/mcp (127.0.0.1 only)");
-    axum::serve(listener, app).await.context("serve bots HTTP server")
+    let address = async {
+        match tunnel_home {
+            Some(home) => crate::bots::tunnel::keep(home, port).await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        served = async { axum::serve(listener, app).await } => served.context("serve bots HTTP server"),
+        () = address => Ok(()),
+        () = asked_to_stop() => Ok(()),
+    }
+}
+
+async fn asked_to_stop() {
+    #[cfg(unix)]
+    if let Ok(mut ended) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        tokio::select! {
+            _ = ended.recv() => {}
+            _ = tokio::signal::ctrl_c() => {}
+        }
+        return;
+    }
+    let _ = tokio::signal::ctrl_c().await;
 }
 
 async fn health(State(st): State<Arc<ServerState>>, headers: HeaderMap) -> Response {
@@ -554,7 +581,9 @@ async fn oauth_authorize_get(
     };
     let now = now_secs();
     let scope = q.scope.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "bot:chat offline_access".into());
-    let bot_hint = predefined_bot.or_else(|| q.bot.filter(|b| cfg.bots.contains_key(b)));
+    let bot_hint = predefined_bot
+        .or_else(|| q.bot.filter(|b| cfg.bots.contains_key(b)))
+        .or_else(|| signing_in(&st.home, &cfg, &redirect_uri, now));
     let pending = PendingAuth {
         id: auth_id,
         client_id: client_id.clone(),
@@ -573,7 +602,7 @@ async fn oauth_authorize_get(
         created_at: now,
         expires_at: now + AUTH_CODE_TTL,
     };
-    let page = authorize_page(StatusCode::OK, &pending, &cfg, pending.bot_hint.as_deref(), None);
+    let wait = format!("/oauth/wait?auth_id={}", pending.id);
     let waiting = pending.bot_hint.as_ref().and_then(|name| cfg.bots.get(name));
     let notice = waiting.map_or_else(|| "A bot".to_string(), |b| b.display_name.clone());
     match update_oauth(&st.home, |oauth| Ok(oauth.add_pending(pending))) {
@@ -581,8 +610,91 @@ async fn oauth_authorize_get(
         Ok(false) => return text_error(StatusCode::SERVICE_UNAVAILABLE, "too many pending authorizations"),
         Err(e) => return text_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
-    st.tell_owner(&format!("sign-in {notice}"), format!("{notice} is waiting for you to approve its sign-in to Gray."));
-    page
+    st.tell_owner(
+        &format!("sign-in {notice}"),
+        format!("{notice} wants to connect to Gray. Press Allow on the Bots page if you just started this."),
+    );
+    Redirect::to(&wait).into_response()
+}
+
+fn signing_in(home: &std::path::Path, cfg: &BotsConfig, redirect_uri: &str, now: u64) -> Option<String> {
+    let host = Url::parse(redirect_uri).ok()?.host_str()?.to_ascii_lowercase();
+    let from_host = |b: &&BotRecord| presets::of(home, b).is_some_and(|p| p.signs_in_from(&host));
+    let latest = |bots: Vec<&BotRecord>| bots.into_iter().max_by_key(|b| b.asked_at).map(|b| b.name.clone());
+    latest(cfg.bots.values().filter(from_host).collect()).or_else(|| {
+        let recent = |b: &&BotRecord| b.asked_at.is_some_and(|at| at + ASKED_WINDOW > now);
+        latest(cfg.bots.values().filter(recent).collect())
+    })
+}
+
+#[derive(Deserialize)]
+struct WaitQuery {
+    auth_id: String,
+    code: Option<String>,
+}
+
+async fn oauth_wait(State(st): State<Arc<ServerState>>, headers: HeaderMap, Query(q): Query<WaitQuery>) -> Response {
+    let cfg = load_config(&st.home).unwrap_or_default();
+    if let Err(r) = st.validate_host_and_origin(&cfg, &headers) {
+        return r;
+    }
+    if !st.allow_unauthenticated(&headers, &WAIT_LIMITS) {
+        return rate_limited();
+    }
+    let oauth = load_oauth(&st.home).unwrap_or_default();
+    let pending = oauth.pending.get(&q.auth_id).filter(|p| !p.used && p.expires_at > now_secs());
+    let Some(pending) = pending else {
+        return sign_in_page(
+            "",
+            "<h2>This sign-in has ended</h2><p>Go back to your assistant and press Connect again.</p>",
+        );
+    };
+    if pending.denied || pending.approved_bot.is_some() {
+        let form = AuthorizeForm {
+            auth_id: q.auth_id,
+            bot: String::new(),
+            pairing_code: String::new(),
+            decision: String::new(),
+        };
+        return update_config(&st.home, |cfg| {
+            update_oauth(&st.home, |oauth| Ok(decide_authorization(form, cfg, oauth)))
+        })
+        .unwrap_or_else(|e| text_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()));
+    }
+    if q.code.is_some() {
+        return authorize_page(StatusCode::OK, pending, &cfg, pending.bot_hint.as_deref(), None);
+    }
+    let who = pending.bot_hint.as_ref().and_then(|name| cfg.bots.get(name));
+    let who = who.map_or_else(|| "This assistant".to_string(), |b| b.display_name.clone());
+    sign_in_page(
+        "<meta http-equiv=\"refresh\" content=\"2\">",
+        &format!(
+            "<h2>Press Allow in Gray</h2>\
+             <p>{} wants to connect. Open the Bots page in Gray on your computer, check that it shows this number, and press Allow.</p>\
+             <p style=\"font-size:44px;letter-spacing:6px;margin:24px 0\"><strong>{}</strong></p>\
+             <p style=\"color:#555\">This page continues by itself.</p>\
+             <p style=\"font-size:13px\"><a style=\"color:#555\" href=\"/oauth/wait?auth_id={}&amp;code=1\">Use a pairing code instead</a></p>",
+            html_escape(&visible_text(&who)),
+            pending.number(),
+            html_escape(&pending.id),
+        ),
+    )
+}
+
+fn sign_in_page(head: &str, body: &str) -> Response {
+    let html = format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\">{head}<title>Connect to Gray</title></head>\
+         <body style=\"font-family:system-ui,sans-serif;max-width:520px;margin:48px auto;padding:0 16px;color:#111;background:#fff\">{body}</body></html>"
+    );
+    let mut resp = Html(html).into_response();
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    resp
 }
 
 #[derive(Deserialize)]

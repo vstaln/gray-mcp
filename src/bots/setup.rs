@@ -17,8 +17,8 @@ pub fn detect_tailscale_host() -> Option<String> {
 }
 
 pub fn effective_public_url(cfg: &BotsConfig) -> (String, bool) {
-    if let Some(url) = cfg.public_url.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
-        return (url.trim_end_matches('/').to_string(), true);
+    if let Some(url) = cfg.address() {
+        return (url.to_string(), true);
     }
     if let Some(ts) = detect_tailscale_host() {
         return (format!("https://{ts}"), true);
@@ -41,13 +41,12 @@ fn steps(home: &Path, cfg: &BotsConfig, bot: &BotRecord, token: Option<&str>, co
         let (base, known) = effective_public_url(cfg);
         let (funnel, cloudflare) = tunnel_commands(cfg.port);
         if known {
-            out.push_str(&format!(
-                "This bot is online, so it reaches Gray through your public address. Gray never opens a tunnel itself. If none is running, start one with `{funnel}` or `{cloudflare}`.\n\n"
-            ));
+            out.push_str("This bot is online, so it reaches Gray through your public address.\n\n");
             format!("{base}/mcp")
         } else {
             out.push_str(&format!(
-                "This bot is online and Gray has no public address yet, so the bot cannot reach Gray. Start a tunnel with `{funnel}` or `{cloudflare}`, then save its address with `gray bots url ADDRESS`.\n\n"
+                "This bot is online and Gray has no public address yet, so the bot cannot reach Gray. Start a tunnel with `{funnel}` or `{cloudflare}`, then save its address with `gray bots url ADDRESS`. `gray bots connect {}` can do both for you.\n\n",
+                bot.name
             ));
             "(your public address)/mcp".into()
         }

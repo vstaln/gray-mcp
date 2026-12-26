@@ -189,6 +189,7 @@ pub async fn run(cmd: BotsCmd) -> anyhow::Result<()> {
             if clear {
                 update_config(&home, |cfg| {
                     cfg.public_url = None;
+                    cfg.tunnel = false;
                     Ok(())
                 })?;
                 println!("Cleared configured public URL.");
@@ -350,7 +351,8 @@ pub fn describe_auth(cfg: &BotsConfig, p: &PendingAuth) -> String {
         None => "none named".into(),
     };
     format!(
-        "Client name:   {} (chosen by the caller, not verified)\nClient id:     {}\nRedirect host: {}\nRequested bot: {bot}\nScope:         {}",
+        "Number:        {} (must match the page in your browser)\nClient name:   {} (chosen by the caller, not verified)\nClient id:     {}\nRedirect host: {}\nRequested bot: {bot}\nScope:         {}",
+        p.number(),
         one_line(p.client_name.as_deref().unwrap_or("none given")),
         one_line(&p.client_id),
         redirect_host(p),
@@ -474,7 +476,7 @@ pub fn approve_oauth_request(home: &Path, auth_id: &str, raw_bot: &str) -> anyho
         pending.approved_bot = Some(bot_name.clone());
         Ok(())
     })?;
-    Ok(format!("Approved OAuth login {auth_id} for bot '{bot_name}'. Click Approve in the browser window to finish."))
+    Ok(format!("Approved OAuth login {auth_id} for bot '{bot_name}'. The browser window finishes by itself."))
 }
 
 pub fn deny_oauth_request(home: &Path, auth_id: &str) -> anyhow::Result<String> {

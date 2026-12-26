@@ -135,11 +135,11 @@ async fn act(home: &Path, head: &str, args: &[String]) -> anyhow::Result<String>
                 "that is not a public web address"
             );
             set_public(home, Some(clean.to_string()))?;
-            "Saved the public address. Open an online bot to copy its steps.".into()
+            "Saved the public address. Press Connect again on each online bot.".into()
         }
         "clear-address" => {
             set_public(home, None)?;
-            "Removed the saved public address.".into()
+            "Closed the public address. Online bots cannot reach Gray until you connect one again.".into()
         }
         "wake-address" => {
             let url = pasted()?;
@@ -178,7 +178,7 @@ async fn act(home: &Path, head: &str, args: &[String]) -> anyhow::Result<String>
         "approve-auth" => {
             let name = bot_named(&load_config(home)?, arg(1)?)?.display_name.clone();
             approve_oauth_request(home, arg(0)?, arg(1)?)?;
-            format!("Approved the sign-in for {name}. Press Approve in the browser window to finish.")
+            format!("Allowed {name}. Your browser finishes the rest.")
         }
         "deny-auth" => {
             deny_oauth_request(home, arg(0)?)?;
@@ -199,14 +199,6 @@ fn add(home: &Path, name: &str) -> anyhow::Result<String> {
     let cfg = load_config(home)?;
     let (bot, preset) = (&made.record, preset_of(home, &made.record)?);
     let title = &bot.display_name;
-    if needs_address(&cfg, &preset) {
-        return Ok(format!(
-            "Added {title}. It needs a public address before it can connect. Set one under Connection settings, then open {title} to copy its steps."
-        ));
-    }
-    if preset.open.is_some() {
-        connect::connect(home, &name)?;
-    }
     let steps = private_steps(&cfg, bot, &preset, &made.raw_token, &made.raw_pairing_code);
     if !copy_to_clipboard(&steps) {
         return Ok(format!(
@@ -215,6 +207,9 @@ fn add(home: &Path, name: &str) -> anyhow::Result<String> {
     }
     let on = service::listening(cfg.port) || service::start(home).is_ok();
     let first = if on { "" } else { "Turn bots on first. " };
+    if preset.copy.is_some() {
+        return Ok(format!("Copied a private setup line for {title}. {first}{}", preset.paste));
+    }
     Ok(format!(
         "Added {title} and copied its setup steps. {first}Paste them somewhere private, because they include a secret, and follow them."
     ))
@@ -233,6 +228,9 @@ fn copy_steps(home: &Path, name: &str) -> anyhow::Result<String> {
         (String::new(), new_pairing_code(home, name)?.1)
     };
     ensure!(copy_to_clipboard(&private_steps(&cfg, bot, &preset, &token, &code)), NO_CLIPBOARD);
+    if preset.copy.is_some() {
+        return Ok(format!("Copied a new private setup line for {}. {}", bot.display_name, preset.paste));
+    }
     Ok(format!(
         "Copied new steps for {}. Paste them somewhere private, because they include a secret, and follow them.",
         bot.display_name
@@ -331,7 +329,13 @@ fn render_main(home: &Path) -> anyhow::Result<Value> {
             let show = ["bots", "page", "show", &bot.name];
             let ready = preset.as_ref().filter(|p| !needs_address(&cfg, p));
             let automatic = ready.is_some_and(|p| connect::found(home, p).automatic);
-            let actions = match (met(bot), automatic) {
+            let far = ready.is_some_and(|p| p.place == Place::Online);
+            let moved = connect::moved(&cfg, bot);
+            let actions = match (met(bot) && !moved, automatic) {
+                (false, _) if far => json!([
+                    online_button(&cfg, if moved { "Connect again" } else if bot.asked_at.is_none() { "Connect" } else { "Copy address again" }, &bot.name, moved || bot.asked_at.is_none()),
+                    {"label": "Details", "page": show},
+                ]),
                 (true, _) => {
                     json!([{"label": "Open chat", "session": bot.session_id}, {"label": "Details", "page": show}])
                 }
@@ -429,18 +433,28 @@ fn offer_row(cfg: &BotsConfig, p: &Preset, found: &Found) -> Value {
         Place::Computer if found.installed => "Found on this computer",
         Place::Computer if p.program.is_none() => "Runs on this computer",
         Place::Computer => "Not found on this computer",
-        Place::Online if blocked => "Online, needs a public address",
+        Place::Online if blocked => "Online, needs cloudflared or your own public address",
         Place::Online => "Online",
     };
     let action = if p.id == OTHER {
         json!({"label": "Connect", "edit": "", "hint": "A short name for the bot", "save": "Connect", "argv": ["bots", "page", "add-named"]})
-    } else if found.automatic && !blocked {
+    } else if p.place == Place::Online && !blocked {
+        online_button(cfg, "Connect", &p.id, false)
+    } else if found.automatic {
         connect_button("Connect", &p.id, &p.name, found.installed)
     } else {
         json!({"label": "Connect", "argv": ["bots", "page", "add", p.id]})
     };
     let icon = if p.id == OTHER { "plus" } else { "bot" };
     json!({"id": format!("add-{}", p.id), "logo": logo(Some(p)), "icon": icon, "title": p.name, "detail": detail, "actions": [action]})
+}
+
+fn online_button(cfg: &BotsConfig, label: &str, name: &str, primary: bool) -> Value {
+    let mut button = json!({"label": label, "primary": primary, "argv": ["bots", "page", "connect", name]});
+    if !effective_public_url(cfg).1 {
+        button["confirm"] = json!("Open a public address to Gray?");
+    }
+    button
 }
 
 fn connect_button(label: &str, name: &str, title: &str, primary: bool) -> Value {
@@ -466,6 +480,26 @@ fn public_row(cfg: &BotsConfig, known: bool) -> Value {
             ],
         });
     }
+    if cfg.tunnel_url.is_some() {
+        return json!({
+            "id": "public",
+            "title": "Public address",
+            "detail": "Open. It changes when bots or this computer restart, and online bots must then be connected again.",
+            "actions": [
+                {"label": "Copy address", "argv": ["bots", "page", "copy-public"]},
+                set("Use my own"),
+                {"label": "Close", "confirm": "Cut off online bots?", "argv": ["bots", "page", "clear-address"]},
+            ],
+        });
+    }
+    if !known && connect::can_open_address() {
+        return json!({
+            "id": "public",
+            "title": "Public address",
+            "detail": "Closed. Gray opens one when you connect an online bot.",
+            "actions": [set("Use my own")],
+        });
+    }
     let (tailscale, cloudflare) = tunnel_commands(cfg.port);
     let mut actions = vec![
         json!({"label": "Copy Tailscale command", "argv": ["bots", "page", "copy-command", "tailscale"]}),
@@ -483,7 +517,7 @@ fn public_row(cfg: &BotsConfig, known: bool) -> Value {
         (
             "Not set, so online bots cannot reach Gray yet.",
             format!(
-                "Online bots need a web address that leads to this computer. Gray never opens one by itself.\n\n1. Run one of these in a terminal. The first needs Tailscale, the second needs Cloudflare's cloudflared.\n   - `{tailscale}`\n   - `{cloudflare}`\n2. Copy the https:// address it prints.\n3. Press Set address and paste it."
+                "Online bots need a web address that leads to this computer. Gray opens one by itself when Cloudflare's cloudflared is installed. To use your own instead:\n\n1. Run one of these in a terminal. The first needs Tailscale, the second needs Cloudflare's cloudflared.\n   - `{tailscale}`\n   - `{cloudflare}`\n2. Copy the https:// address it prints.\n3. Press Set address and paste it."
             ),
         )
     };
@@ -579,6 +613,31 @@ fn connect_section(home: &Path, cfg: &BotsConfig, bot: &BotRecord, preset: &Pres
     let title = &bot.display_name;
     let blocked = needs_address(cfg, preset);
     let (token, code) = (preset.steps.contains("{token}"), preset.steps.contains("{code}"));
+    if preset.place == Place::Online && !blocked {
+        let again = met(bot) && !connect::moved(cfg, bot);
+        let mut actions = Vec::new();
+        if again {
+            actions.push(json!({"label": "Disconnect", "confirm": "End its access until you connect it again?", "argv": ["bots", "page", "disconnect", bot.name]}));
+        } else {
+            actions.push(online_button(cfg, "Copy address and open it", &bot.name, true));
+        }
+        let rest = preset.steps.lines().skip_while(|l| !l.starts_with("When Gray asks")).skip(1).map(ended);
+        let steps: Vec<String> = [
+            format!("Press the button below. Gray copies its address and opens {title}."),
+            preset.paste.clone(),
+            "When Gray asks, press Allow on the Bots page.".to_string(),
+        ]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .chain(rest)
+        .collect();
+        return json!({
+            "id": "connect",
+            "title": format!("How to connect {title}"),
+            "text": if again { format!("{title} is connected.") } else { listed(&steps) },
+            "actions": actions,
+        });
+    }
     let mut steps = Vec::new();
     if !running {
         steps.push("Press Turn bots on, above.".to_string());
@@ -716,14 +775,16 @@ fn waiting_rows(home: &Path, cfg: &BotsConfig, queue: &[BotRequest], only: Optio
             (None, None) => cfg.bots.keys().map(String::as_str).collect(),
         };
         let host = redirect_host(p);
+        let hinted = p.bot_hint.as_ref().and_then(|name| cfg.bots.get(name));
+        let bare = host.split(':').next().unwrap_or_default();
+        let expected = hinted.and_then(|b| presets::of(home, b)).is_some_and(|p| p.signs_in_from(bare));
         let mut actions: Vec<Value> = targets
             .iter()
             .map(|name| {
                 let shown = cfg.bots.get(*name).map_or(*name, |b| b.display_name.as_str());
                 json!({
-                    "label": if targets.len() == 1 { "Approve".to_string() } else { format!("Approve as {shown}") },
+                    "label": if targets.len() == 1 { "Allow".to_string() } else { format!("Allow as {shown}") },
                     "primary": targets.len() == 1,
-                    "confirm": format!("Give {host} access as {shown}?"),
                     "argv": ["bots", "page", "approve-auth", p.id, name],
                 })
             })
@@ -731,10 +792,15 @@ fn waiting_rows(home: &Path, cfg: &BotsConfig, queue: &[BotRequest], only: Optio
         actions.push(json!({"label": "Deny", "argv": ["bots", "page", "deny-auth", p.id]}));
         rows.push(json!({
             "id": format!("auth-{}", p.id),
+            "logo": hinted.and_then(|b| logo(presets::of(home, b).as_ref())),
             "icon": "globe",
-            "title": format!("Sign-in from {host}"),
-            "detail": format!("Asked {}. Approve it only if you just started it.", ago(p.created_at, now)),
-            "text": literal_block(&signin(cfg, p)),
+            "title": format!("{} wants to connect", hinted.map_or(host.as_str(), |b| b.display_name.as_str())),
+            "detail": format!(
+                "Allow it only if your browser shows {}. Asked {} from {host}.",
+                p.number(),
+                ago(p.created_at, now)
+            ),
+            "text": if expected { String::new() } else { literal_block(&signin(cfg, p)) },
             "tone": "warn",
             "actions": actions,
         }));
@@ -765,8 +831,17 @@ fn state(cfg: &BotsConfig, bot: &BotRecord, preset: Option<&Preset>, queue: &[Bo
     if !met(bot) {
         return match preset.is_some_and(|p| needs_address(cfg, p)) {
             true => ("Not connected yet. It needs a public address first.".into(), true),
+            false if preset.is_some_and(|p| p.place == Place::Online && !p.paste.is_empty()) => {
+                (format!("Not connected yet. {}", preset.map_or("", |p| p.paste.as_str())), false)
+            }
             false => (format!("Not connected yet. Waiting to hear from {}.", bot.display_name), false),
         };
+    }
+    if connect::moved(cfg, bot) {
+        return (
+            format!("Gray's public address changed, so {} cannot reach it. Connect it again.", bot.display_name),
+            true,
+        );
     }
     let seen = match bot.last_seen_at {
         Some(at) => format!("Connected, last seen {}.", ago(at, now_secs())),
@@ -826,7 +901,7 @@ fn subscribed(home: &Path, bot: &BotRecord) -> bool {
 }
 
 fn needs_address(cfg: &BotsConfig, preset: &Preset) -> bool {
-    preset.place == Place::Online && !effective_public_url(cfg).1
+    preset.place == Place::Online && !effective_public_url(cfg).1 && !connect::can_open_address()
 }
 
 fn bot_named<'a>(cfg: &'a BotsConfig, raw_name: &str) -> anyhow::Result<&'a BotRecord> {
@@ -841,6 +916,7 @@ fn preset_of(home: &Path, bot: &BotRecord) -> anyhow::Result<Preset> {
 fn set_public(home: &Path, url: Option<String>) -> anyhow::Result<()> {
     update_config(home, |cfg| {
         cfg.public_url = url;
+        cfg.tunnel = false;
         Ok(())
     })
 }
@@ -894,6 +970,9 @@ fn private_steps(cfg: &BotsConfig, bot: &BotRecord, preset: &Preset, token: &str
         Place::Computer => local_url(cfg),
         Place::Online => format!("{}/mcp", effective_public_url(cfg).0),
     };
+    if let Some(copy) = &preset.copy {
+        return filled(copy, &bot.name, &url, token, code).join("\n");
+    }
     let mut out = format!(
         "Connect {} to Gray\nKeep this private: it lets the bot reach Gray.\n\n{}\n",
         bot.display_name,

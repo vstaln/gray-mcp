@@ -23,7 +23,7 @@ hmac = "0.12"
 serde_urlencoded = "0.7"
 sha2 = "0.10"
 subtle = "2.6"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "process", "io-std", "io-util", "sync", "time", "fs"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "process", "io-std", "io-util", "signal", "sync", "time", "fs"] }
 url = "2.5"
 async-trait = "0.1"
 

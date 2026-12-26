@@ -58,6 +58,10 @@ pub struct BotRecord {
     pub created_at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_seen_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked_at: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -67,9 +71,23 @@ pub struct BotsConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_url: Option<String>,
     #[serde(default)]
+    pub tunnel: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tunnel_url: Option<String>,
+    #[serde(default)]
     pub allowed_hosts: Vec<String>,
     #[serde(default)]
     pub bots: BTreeMap<String, BotRecord>,
+}
+
+impl BotsConfig {
+    pub fn own_address(&self) -> Option<&str> {
+        self.public_url.as_deref().map(|u| u.trim().trim_end_matches('/')).filter(|u| !u.is_empty())
+    }
+
+    pub fn address(&self) -> Option<&str> {
+        self.own_address().or(self.tunnel_url.as_deref())
+    }
 }
 
 fn default_port() -> u16 {
@@ -78,7 +96,14 @@ fn default_port() -> u16 {
 
 impl Default for BotsConfig {
     fn default() -> Self {
-        Self { port: DEFAULT_PORT, public_url: None, allowed_hosts: Vec::new(), bots: BTreeMap::new() }
+        Self {
+            port: DEFAULT_PORT,
+            public_url: None,
+            tunnel: false,
+            tunnel_url: None,
+            allowed_hosts: Vec::new(),
+            bots: BTreeMap::new(),
+        }
     }
 }
 
@@ -174,6 +199,13 @@ pub struct PendingAuth {
     pub used: bool,
     pub created_at: u64,
     pub expires_at: u64,
+}
+
+impl PendingAuth {
+    pub fn number(&self) -> String {
+        let hash = sha256_bytes(self.id.as_bytes());
+        format!("{:04}", u16::from_be_bytes([hash[0], hash[1]]) % 10_000)
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -486,6 +518,8 @@ pub fn add_bot(home: &Path, raw_name: &str, kind_override: Option<&str>) -> anyh
             webhook_secret: None,
             created_at: now_secs(),
             last_seen_at: None,
+            address: None,
+            asked_at: None,
         };
         ensure_bot_session(home, &session_id, &display_name)?;
         cfg.bots.insert(name.clone(), record.clone());

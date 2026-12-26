@@ -7,12 +7,16 @@ use anyhow::{anyhow, ensure};
 
 use crate::bots::presets::{self, Place, Preset};
 use crate::bots::service;
-use crate::bots::setup::effective_public_url;
+use crate::bots::setup::detect_tailscale_host;
 use crate::bots::store::{
-    add_bot, bots_dir, load_config, now_secs, random_hex, rotate_bot, update_config, validate_bot_name, write_private,
+    BotRecord, BotsConfig, add_bot, bots_dir, load_config, now_secs, random_hex, rotate_bot, update_config,
+    validate_bot_name, write_private,
 };
+use crate::bots::tunnel;
 
 const TIME_LIMIT: Duration = Duration::from_secs(90);
+const ADDRESS_LIMIT: Duration = Duration::from_secs(45);
+const FUNNEL_LIMIT: Duration = Duration::from_secs(10);
 const STEP_LIMIT: Duration = Duration::from_secs(30);
 
 pub struct Found {
@@ -40,8 +44,9 @@ pub fn connect(home: &Path, raw_name: &str) -> anyhow::Result<String> {
     }
     .ok_or_else(|| anyhow!("No setup steps were found for this bot."))?;
     let title = if preset.id == presets::OTHER { name.clone() } else { preset.name.clone() };
-    let connected =
-        existing.is_some_and(|b| b.last_seen_at.is_some() || b.oauth_tokens.iter().any(|t| t.expires_at > now_secs()));
+    let connected = existing.is_some_and(|b| {
+        !moved(&cfg, b) && (b.last_seen_at.is_some() || b.oauth_tokens.iter().any(|t| t.expires_at > now_secs()))
+    });
 
     let mut token = None;
     if existing.is_none() {
@@ -65,7 +70,7 @@ pub fn connect(home: &Path, raw_name: &str) -> anyhow::Result<String> {
     }
 
     if preset.place == Place::Online {
-        return online(&load_config(home)?, &preset, &name, &title);
+        return online(home, &preset, &name, &title);
     }
     let found = found(home, &preset);
     if !found.automatic {
@@ -203,22 +208,64 @@ fn run(home: &Path, argv: &[String], input: &str, deadline: Instant) -> Result<S
     result.map(|()| text)
 }
 
-fn online(cfg: &crate::bots::store::BotsConfig, preset: &Preset, name: &str, title: &str) -> anyhow::Result<String> {
-    let (base, known) = effective_public_url(cfg);
-    if !known {
-        return Ok(format!(
-            "{title} is online, so Gray needs a public address first; save one with `gray bots url ADDRESS`."
-        ));
+pub fn moved(cfg: &BotsConfig, bot: &BotRecord) -> bool {
+    bot.address.as_deref().is_some_and(|had| cfg.address().is_some_and(|now| now != had))
+}
+
+pub fn can_open_address() -> bool {
+    tunnel::program().is_some()
+}
+
+fn open_address(home: &Path) -> anyhow::Result<String> {
+    if let Some(url) = load_config(home)?.address() {
+        return Ok(url.to_string());
     }
-    let copied = copy(&format!("{base}/mcp"));
+    let port = load_config(home)?.port.to_string();
+    let funnel = ["tailscale", "funnel", "--bg", &port].map(String::from);
+    if let Some(host) = detect_tailscale_host()
+        && run(home, &funnel, "", Instant::now() + FUNNEL_LIMIT).is_ok()
+    {
+        return Ok(format!("https://{host}"));
+    }
+    ensure!(
+        can_open_address(),
+        "Gray needs a public address for online bots. Install cloudflared and try again, or save an address of your own under Connection settings."
+    );
+    update_config(home, |cfg| {
+        cfg.tunnel = true;
+        Ok(())
+    })?;
+    let until = Instant::now() + ADDRESS_LIMIT;
+    while Instant::now() < until {
+        if let Some(url) = load_config(home)?.address() {
+            return Ok(url.to_string());
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    Err(anyhow!("Gray could not open a public address. Check the internet connection and try again."))
+}
+
+fn online(home: &Path, preset: &Preset, name: &str, title: &str) -> anyhow::Result<String> {
+    let base = open_address(home)?;
+    update_config(home, |cfg| {
+        if let Some(bot) = cfg.bots.get_mut(name) {
+            bot.address = Some(base.clone());
+            bot.asked_at = Some(now_secs());
+            bot.last_seen_at = None;
+            bot.oauth_tokens.clear();
+        }
+        Ok(())
+    })?;
+    let url = format!("{base}/mcp");
+    let copied = copy(&url);
     let opened = preset.open.as_deref().filter(|u| u.starts_with("https://")).is_some_and(open);
     let first = match (copied, opened) {
-        (true, true) => format!("Gray copied its address and opened {title}"),
-        (true, false) => "Gray copied its address".to_string(),
-        (false, true) => format!("Gray opened {title}; copy its address from the setup steps"),
-        (false, false) => format!("Open {title} and copy Gray's address from the setup steps"),
+        (true, true) => format!("Gray copied its address and opened {title}."),
+        (true, false) => format!("Gray copied its address. Open {title}."),
+        (false, true) => format!("Gray opened {title}. Its address is {url}"),
+        (false, false) => format!("Open {title}. Gray's address is {url}"),
     };
-    Ok(format!("{first}; add it there as a custom connector, then use `gray bots pair {name}` for the sign-in code."))
+    Ok(format!("{first} {} Then press Allow on Gray's Bots page.", preset.paste).replace("  ", " "))
 }
 
 fn copy(text: &str) -> bool {

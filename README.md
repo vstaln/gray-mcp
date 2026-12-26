@@ -185,8 +185,16 @@ bot that speaks MCP over HTTP works.
 the bot. A known name such as `hermes` or `dots` picks its setup steps;
 `--kind ID` picks them for a bot with another name. A bot on this computer
 connects to `http://127.0.0.1:7865/mcp`. An online bot needs a public https
-address, which you provide with your own tunnel and save with
-`gray bots url`. `gray bots setup NAME` shows the steps again.
+address. Connect opens one with `tailscale funnel` when Tailscale is running,
+otherwise with `cloudflared`. A cloudflared address closes with the bot
+server and changes each time it starts, and online bots must then be
+connected again. `gray bots url` saves an address of your own instead.
+`gray bots setup NAME` shows the steps again.
+
+**Signing in.** When an online bot signs in, its browser page shows a number
+and the Bots page asks you to allow it. Press Allow only if the numbers
+match; the browser then continues by itself. `gray bots pair NAME` still
+makes a pairing code for use on a browser away from this computer.
 
 **Presets.** Add your own kinds in `~/.gray/bots/presets.json`, a list that
 is merged over the built-in one by `id`:
@@ -205,8 +213,9 @@ is merged over the built-in one by `id`:
 for Hermes and OpenClaw, runs the bot's own setup commands. For an online bot
 it copies Gray's public address and opens the bot's website. A preset may add
 `program`, `before`, `connect` (lists of arguments, never a shell), `input`
-(what each `connect` command reads), `connect_wake`, `calls_in` and `open`,
-using `{url}`, `{token}`, `{name}`, `{secret}` and `{wake_url}`.
+(what each `connect` command reads), `connect_wake`, `calls_in`, `open`,
+`hosts` (other sites the bot signs in from), `paste` (where the address goes)
+and `copy` (a line to copy in place of the steps), using `{url}`, `{token}`, `{name}`, `{secret}` and `{wake_url}`.
 
 **Asking.** In a session, Gray has `bots_list`, `bots_ask` and `bots_read`.
 The bot answers with `bot_answer`, and only for questions asked of it.

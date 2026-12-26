@@ -51,6 +51,21 @@ pub struct Preset {
     pub after: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hosts: Vec<String>,
+    #[serde(default)]
+    pub paste: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy: Option<String>,
+}
+
+impl Preset {
+    pub fn signs_in_from(&self, host: &str) -> bool {
+        let own = self.open.as_deref().and_then(|u| url::Url::parse(u).ok());
+        let own = own.as_ref().and_then(|u| u.host_str());
+        let under = |of: &str| host == of || host.strip_suffix(of).is_some_and(|rest| rest.ends_with('.'));
+        own.into_iter().chain(self.hosts.iter().map(String::as_str)).any(under)
+    }
 }
 
 pub fn all(home: &Path) -> Vec<Preset> {
