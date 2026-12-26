@@ -27,7 +27,7 @@
   {"id": "duet", "name": "Claude Duet", "logo": "claude", "aliases": ["claude-duet", "claude"], "place": "online", "wake": "checks",
    "open": "https://claude.ai/",
    "steps": "On claude.ai, open Customize > Connectors > Add custom connector and enter {url}\nWhen it asks you to sign in, use the pairing code {code}.\nThen tell Duet: when you check in, read Gray's messages and answer them."},
-  {"id": "muse", "name": "Meta Muse", "logo": "muse", "aliases": ["meta-muse"], "place": "online", "wake": "checks",
+  {"id": "muse", "name": "Meta Muse", "logo": "meta", "aliases": ["meta-muse"], "place": "online", "wake": "checks",
    "open": "https://meta.ai/",
    "steps": "In a Muse chat, say: Connect to my custom MCP server at {url}\nWhen it asks you to sign in, use the pairing code {code}."},
   {"id": "manus", "name": "Manus", "logo": "manus", "aliases": ["cue"], "place": "online", "wake": "checks",
