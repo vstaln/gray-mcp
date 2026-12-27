@@ -52,9 +52,8 @@ fn on_path(cmd: &str) -> bool {
 /// finds `npx.cmd`, which `Command` alone never does.
 pub fn find_on_path(cmd: &str) -> Option<std::path::PathBuf> {
     let exts = pathext();
-    std::env::split_paths(&std::env::var_os("PATH")?).find_map(|d| {
-        exts.iter().map(|e| d.join(format!("{cmd}{e}"))).chain([d.join(cmd)]).find(|p| p.is_file())
-    })
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .find_map(|d| exts.iter().map(|e| d.join(format!("{cmd}{e}"))).chain([d.join(cmd)]).find(|p| p.is_file()))
 }
 
 /// Suffixes a bare command name can carry — `PATHEXT` on Windows, none on
