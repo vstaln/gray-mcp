@@ -44,7 +44,7 @@ impl McpClient {
         let fut = async {
             match &entry.transport {
                 Transport::Stdio { command, args, env, env_file } => {
-                    let mut cmd = tokio::process::Command::new(command);
+                    let mut cmd = tokio::process::Command::new(crate::config::locate(command));
                     cmd.args(args);
                     if let Some(f) = env_file {
                         cmd.envs(load_env_file(f)?);
@@ -93,6 +93,10 @@ impl McpClient {
             Ok(r) => r.map_err(|e| anyhow!("{e}")),
             Err(_) => Err(anyhow!("timed out after {}s", timeout.as_secs())),
         }
+    }
+
+    pub fn alive(&self) -> bool {
+        !self.service.is_transport_closed()
     }
 
     /// Ask the service task to stop; the child process (if any) exits with it.

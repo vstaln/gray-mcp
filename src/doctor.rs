@@ -41,33 +41,6 @@ pub struct Row {
     pub notes: Vec<String>,
 }
 
-fn on_path(cmd: &str) -> bool {
-    if cmd.contains('/') || cmd.contains('\\') || cmd.starts_with('~') {
-        return crate::config::expand_home(cmd).is_file();
-    }
-    let exts = pathext();
-    std::env::var_os("PATH")
-        .map(|p| {
-            std::env::split_paths(&p)
-                .any(|d| d.join(cmd).is_file() || exts.iter().any(|e| d.join(format!("{cmd}{e}")).is_file()))
-        })
-        .unwrap_or(false)
-}
-
-/// Suffixes a bare command name can carry — `PATHEXT` on Windows, none on
-/// unix (a unix executable has no magic extension).
-#[cfg(windows)]
-fn pathext() -> Vec<String> {
-    std::env::var("PATHEXT")
-        .map(|v| v.split(';').filter(|s| !s.is_empty()).map(|s| s.to_ascii_lowercase()).collect())
-        .unwrap_or_else(|_| [".com", ".exe", ".bat", ".cmd"].map(String::from).to_vec())
-}
-
-#[cfg(not(windows))]
-fn pathext() -> Vec<String> {
-    Vec::new()
-}
-
 /// Does this config key name look like it carries a secret?
 fn secret_key(k: &str) -> bool {
     let k = k.to_lowercase();
@@ -109,7 +82,7 @@ pub fn static_check(e: &ServerEntry) -> Row {
     let mut warn = false;
     match &e.transport {
         Transport::Stdio { command, args, env_file, .. } => {
-            if !on_path(command) {
+            if !config::on_path(command) {
                 fail = true;
                 notes.push(format!("command not found: {command}"));
             }

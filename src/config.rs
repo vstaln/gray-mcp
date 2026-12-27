@@ -95,6 +95,52 @@ pub fn expand_home(p: &str) -> PathBuf {
     PathBuf::from(p)
 }
 
+fn in_dir(dir: &Path, cmd: &str) -> Option<PathBuf> {
+    std::iter::once(String::new()).chain(pathext()).map(|e| dir.join(format!("{cmd}{e}"))).find(|p| p.is_file())
+}
+
+fn find(cmd: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path).find_map(|d| in_dir(&d, cmd))
+}
+
+/// Where npm puts global commands: beside the real `node`, which is often
+/// only linked into a PATH directory.
+fn beside_node(cmd: &str) -> Option<PathBuf> {
+    let node = find("node")?.canonicalize().ok()?;
+    in_dir(node.parent()?, cmd)
+}
+
+pub fn on_path(cmd: &str) -> bool {
+    if cmd.contains('/') || cmd.contains('\\') || cmd.starts_with('~') {
+        return expand_home(cmd).is_file();
+    }
+    find(cmd).or_else(|| beside_node(cmd)).is_some()
+}
+
+/// The command to spawn: as written when PATH has it, otherwise the copy
+/// beside `node`.
+pub fn locate(cmd: &str) -> PathBuf {
+    if cmd.contains('/') || cmd.contains('\\') || find(cmd).is_some() {
+        return PathBuf::from(cmd);
+    }
+    beside_node(cmd).unwrap_or_else(|| PathBuf::from(cmd))
+}
+
+/// Suffixes a bare command name can carry: `PATHEXT` on Windows, none on
+/// unix (a unix executable has no magic extension).
+#[cfg(windows)]
+fn pathext() -> Vec<String> {
+    std::env::var("PATHEXT")
+        .map(|v| v.split(';').filter(|s| !s.is_empty()).map(|s| s.to_ascii_lowercase()).collect())
+        .unwrap_or_else(|_| [".com", ".exe", ".bat", ".cmd"].map(String::from).to_vec())
+}
+
+#[cfg(not(windows))]
+fn pathext() -> Vec<String> {
+    Vec::new()
+}
+
 /// `~/.gray/mcp.json`.
 pub fn user_path() -> anyhow::Result<PathBuf> {
     Ok(crate::gray_home()?.join("mcp.json"))

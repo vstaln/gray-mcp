@@ -24,6 +24,9 @@ pub trait Conn: Send + Sync {
     async fn list_tools(&self) -> anyhow::Result<Vec<Tool>>;
     async fn call(&self, tool: &str, args: Value, timeout: Duration) -> anyhow::Result<CallToolResult>;
     async fn close(&self) {}
+    fn alive(&self) -> bool {
+        true
+    }
 }
 
 #[async_trait::async_trait]
@@ -36,6 +39,9 @@ impl Conn for McpClient {
     }
     async fn close(&self) {
         McpClient::close(self);
+    }
+    fn alive(&self) -> bool {
+        McpClient::alive(self)
     }
 }
 
@@ -72,6 +78,7 @@ pub struct Hub {
     servers: RwLock<Vec<ServerEntry>>,
     conns: RwLock<HashMap<String, Arc<dyn Conn>>>,
     states: RwLock<BTreeMap<String, State>>,
+    connecting: RwLock<HashMap<String, tokio::task::AbortHandle>>,
     table: RwLock<BTreeMap<String, (String, String)>>,
     defs: RwLock<Vec<Value>>,
     changed_tx: watch::Sender<u64>,
@@ -122,6 +129,7 @@ impl Hub {
             servers: RwLock::new(servers),
             conns: RwLock::new(HashMap::new()),
             states: RwLock::new(states),
+            connecting: RwLock::new(HashMap::new()),
             table: RwLock::new(BTreeMap::new()),
             defs: RwLock::new(Vec::new()),
             changed_tx,
@@ -203,9 +211,7 @@ impl Hub {
             .cloned()
             .collect();
         for entry in pending {
-            let hub = Arc::clone(self);
-            let tx = tx.clone();
-            tokio::spawn(async move { hub.connect_loop(entry, tx, generation).await });
+            self.spawn_connect(entry, tx.clone(), generation);
         }
         let hub = Arc::clone(self);
         tokio::spawn(async move {
@@ -234,9 +240,16 @@ impl Hub {
             }
         };
         self.set_state(name, State::Connecting);
+        self.spawn_connect(entry, tx, self.current_gen());
+    }
+
+    fn spawn_connect(self: &Arc<Self>, entry: ServerEntry, tx: UnboundedSender<String>, generation: u64) {
+        let name = entry.name.clone();
         let hub = Arc::clone(self);
-        let generation = self.current_gen();
-        tokio::spawn(async move { hub.connect_loop(entry, tx, generation).await });
+        let task = tokio::spawn(async move { hub.connect_loop(entry, tx, generation).await });
+        if let Some(old) = self.connecting.write().unwrap().insert(name, task.abort_handle()) {
+            old.abort();
+        }
     }
 
     async fn connect_loop(self: Arc<Self>, entry: ServerEntry, tx: UnboundedSender<String>, generation: u64) {
@@ -373,17 +386,27 @@ impl Hub {
         };
         // Dormant servers spawn on first use: `start_server` kicks the
         // connect loop, then we wait for Ready/Failed before the call.
+        let lost = {
+            let mut conns = self.conns.write().unwrap();
+            let lost = conns.get(&server).is_some_and(|c| !c.alive());
+            if lost {
+                conns.remove(&server);
+            }
+            lost
+        };
         if self.conns.read().unwrap().get(&server).is_none() {
-            if self.state_of(&server) == Some(State::Dormant) {
+            if lost || matches!(self.state_of(&server), Some(State::Dormant | State::Failed { .. })) {
                 self.start_server(&server).await;
             }
             let wait_until = tokio::time::Instant::now() + Duration::from_secs(30);
             loop {
                 match self.state_of(&server) {
                     Some(State::Ready { .. }) => break,
-                    Some(State::Failed { .. }) | Some(State::Denied) | Some(State::Disabled) => {
-                        return error_reply(format!("{server}: not connected"));
+                    Some(State::Failed { error }) => {
+                        return error_reply(format!("{server}: not connected: {error}"));
                     }
+                    Some(State::Denied) => return error_reply(format!("{server}: not connected: access was denied")),
+                    Some(State::Disabled) => return error_reply(format!("{server}: not connected: turned off")),
                     _ => {}
                 }
                 if tokio::time::Instant::now() >= wait_until {
