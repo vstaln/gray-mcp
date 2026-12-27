@@ -166,7 +166,7 @@ pub fn parse(text: &str, source: Source, env: &dyn Fn(&str) -> Option<String>) -
         Source::User => "mcp.json".to_string(),
         Source::Project(d) => d.join(".mcp.json").display().to_string(),
     };
-    let root: Value = match serde_json::from_str(text) {
+    let root: Value = match serde_json::from_str(text.trim_start_matches('\u{feff}')) {
         Ok(v) => v,
         Err(e) => return (vec![], vec![format!("{label}: {e}")]),
     };
