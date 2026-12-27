@@ -44,7 +44,8 @@ impl McpClient {
         let fut = async {
             match &entry.transport {
                 Transport::Stdio { command, args, env, env_file } => {
-                    let mut cmd = tokio::process::Command::new(command);
+                    let found = cfg!(windows).then(|| crate::doctor::find_on_path(command)).flatten();
+                    let mut cmd = tokio::process::Command::new(found.unwrap_or_else(|| command.into()));
                     cmd.args(args);
                     if let Some(f) = env_file {
                         cmd.envs(load_env_file(f)?);

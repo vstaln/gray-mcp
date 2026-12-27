@@ -45,13 +45,16 @@ fn on_path(cmd: &str) -> bool {
     if cmd.contains('/') || cmd.contains('\\') || cmd.starts_with('~') {
         return crate::config::expand_home(cmd).is_file();
     }
+    find_on_path(cmd).is_some()
+}
+
+/// The file a bare command name runs. On Windows `PATHEXT` decides, so `npx`
+/// finds `npx.cmd`, which `Command` alone never does.
+pub fn find_on_path(cmd: &str) -> Option<std::path::PathBuf> {
     let exts = pathext();
-    std::env::var_os("PATH")
-        .map(|p| {
-            std::env::split_paths(&p)
-                .any(|d| d.join(cmd).is_file() || exts.iter().any(|e| d.join(format!("{cmd}{e}")).is_file()))
-        })
-        .unwrap_or(false)
+    std::env::split_paths(&std::env::var_os("PATH")?).find_map(|d| {
+        exts.iter().map(|e| d.join(format!("{cmd}{e}"))).chain([d.join(cmd)]).find(|p| p.is_file())
+    })
 }
 
 /// Suffixes a bare command name can carry — `PATHEXT` on Windows, none on
