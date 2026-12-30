@@ -74,6 +74,7 @@ pub struct Hub {
     states: RwLock<BTreeMap<String, State>>,
     table: RwLock<BTreeMap<String, (String, String)>>,
     defs: RwLock<Vec<Value>>,
+    rebuild_lock: tokio::sync::Mutex<()>,
     changed_tx: watch::Sender<u64>,
     /// Sender handed to connections so they can report `tools/list_changed`;
     /// set by `start`, used by `start_server`.
@@ -124,6 +125,7 @@ impl Hub {
             states: RwLock::new(states),
             table: RwLock::new(BTreeMap::new()),
             defs: RwLock::new(Vec::new()),
+            rebuild_lock: tokio::sync::Mutex::new(()),
             changed_tx,
             notify_tx: RwLock::new(None),
             cache_path: RwLock::new(None),
@@ -270,7 +272,6 @@ impl Hub {
                         return;
                     }
                     self.conns.write().unwrap().insert(entry.name.clone(), conn);
-                    self.set_state(&entry.name, State::Ready { tools: 0 });
                     self.rebuild().await;
                     return;
                 }
@@ -287,6 +288,7 @@ impl Hub {
     /// Re-list every connected server and rebuild table + defs; bumps the
     /// watch channel only when the model-facing defs actually changed.
     pub async fn rebuild(&self) {
+        let _rebuild = self.rebuild_lock.lock().await;
         let order: Vec<String> = self.servers.read().unwrap().iter().map(|s| s.name.clone()).collect();
         let conns: Vec<(String, Arc<dyn Conn>)> = {
             let map = self.conns.read().unwrap();
