@@ -38,14 +38,14 @@ pub const COMPLETION: &[(&str, &str)] = &[
     ("bots", "let other AI assistants message gray"),
 ];
 
-/// The `plugin/manifest` reply. Tools are deliberately empty: the live set
-/// arrives through `plugin/tools`.
+/// The `plugin/manifest` reply. The doctor is static so kit can probe a
+/// server immediately; server tools arrive through `plugin/tools`.
 pub fn manifest() -> serde_json::Value {
     serde_json::json!({
         "name": PLUGIN_NAME,
         "version": env!("CARGO_PKG_VERSION"),
         "protocol": PROTOCOL,
-        "tools": [],
+        "tools": [crate::doctor::tool_def()],
         "description": "connect MCP servers and their tools",
         "commands": COMMANDS,
         "completion": COMPLETION
