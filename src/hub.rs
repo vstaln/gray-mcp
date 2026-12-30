@@ -170,8 +170,8 @@ impl Hub {
             .unwrap()
             .iter()
             .find(|s| s.name == server)
-            .map(|s| s.timeout.as_secs())
-            .unwrap_or(crate::config::DEFAULT_TIMEOUT_SECS);
+            .map(|s| s.timeout.as_secs() + 5)
+            .unwrap_or(crate::config::DEFAULT_TIMEOUT_SECS + 5);
         let tools: Vec<crate::toolcache::CachedTool> = tools
             .iter()
             .map(|t| {
@@ -311,8 +311,8 @@ impl Hub {
                 .unwrap()
                 .iter()
                 .find(|s| s.name == server)
-                .map(|s| s.timeout.as_secs())
-                .unwrap_or(crate::config::DEFAULT_TIMEOUT_SECS);
+                .map(|s| s.timeout.as_secs() + 5)
+                .unwrap_or(crate::config::DEFAULT_TIMEOUT_SECS + 5);
             let mut records = Vec::with_capacity(tools.len());
             for t in tools {
                 let name = names::tool_name(&server, &t.name, &mut taken);

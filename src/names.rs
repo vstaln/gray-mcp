@@ -52,7 +52,9 @@ pub fn cli_aliases(server: &str, raw: &str, mcp: &str) -> Vec<String> {
 pub fn fix_schema(schema: Option<Value>) -> Value {
     let default = || json!({"type": "object", "properties": {}});
     let Some(Value::Object(mut m)) = schema else { return default() };
-    if m.get("type").and_then(Value::as_str) != Some("object") {
+    if m.get("type").and_then(Value::as_str) != Some("object")
+        && !["anyOf", "oneOf", "allOf", "$ref"].iter().any(|key| m.get(*key).is_some())
+    {
         return default();
     }
     if !m.get("properties").is_some_and(Value::is_object) {
