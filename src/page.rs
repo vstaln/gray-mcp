@@ -267,7 +267,20 @@ fn assess(entry: &ServerEntry, facts: &Facts) -> Assessment {
     }
     let stat = doctor::static_check(entry);
     static_notes = stat.notes.clone();
+    let identity = toolcache::identity(entry);
     if stat.level == Level::Fail {
+        if let Some(status) = facts.statuses.servers.get(&entry.name).filter(|s| s.identity == identity && !s.ok) {
+            return Assessment {
+                group: "attention",
+                detail: plain_failure(entry, &status.error),
+                pending: false,
+                failed: true,
+                checked_at: Some(status.checked_at),
+                error: status.error.clone(),
+                logs: status.logs.clone(),
+                static_notes,
+            };
+        }
         let why = static_failure(&stat.notes);
         return Assessment {
             group: "attention",
@@ -280,7 +293,6 @@ fn assess(entry: &ServerEntry, facts: &Facts) -> Assessment {
             static_notes,
         };
     }
-    let identity = toolcache::identity(entry);
     if let Some(status) = facts.statuses.servers.get(&entry.name).filter(|s| s.identity == identity) {
         checked_at = Some(status.checked_at);
         error = status.error.clone();
