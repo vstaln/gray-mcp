@@ -297,6 +297,7 @@ impl Hub {
         let mut taken = HashSet::new();
         let mut table = BTreeMap::new();
         let mut defs = Vec::new();
+        let mut ready = Vec::new();
         for (server, conn) in conns {
             let tools = match conn.list_tools().await {
                 Ok(t) => t,
@@ -306,7 +307,7 @@ impl Hub {
                     continue;
                 }
             };
-            self.set_state(&server, State::Ready { tools: tools.len() });
+            ready.push((server.clone(), tools.len()));
             let timeout_secs = self
                 .servers
                 .read()
@@ -357,6 +358,9 @@ impl Hub {
                 true
             }
         };
+        for (server, tools) in ready {
+            self.set_state(&server, State::Ready { tools });
+        }
         if changed {
             self.changed_tx.send_modify(|v| *v += 1);
         }
