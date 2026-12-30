@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, ensure};
@@ -17,6 +18,8 @@ use crate::toolcache::{self, CachedTool, ToolCache};
 const NOTE_TTL_SECS: u64 = 60;
 const CHECK_LIMIT: Duration = Duration::from_secs(15);
 const RELOAD_WAIT: Duration = Duration::from_secs(6);
+static STATUS_WRITE: Mutex<()> = Mutex::new(());
+
 const NO_CLIPBOARD: &str = "Gray could not use the clipboard. Install wl-clipboard or xclip, then try again.";
 const ACCEPTED: &str = "Paste a web address starting with http:// or https://, a command line such as `npx -y some-server`, or JSON in the usual `mcpServers` form.";
 
@@ -888,7 +891,10 @@ fn cached_tools(entry: &ServerEntry, cache: &CacheFacts) -> Option<Vec<CachedToo
 }
 
 fn cache_hit(entry: &ServerEntry, cache: &CacheFacts) -> Option<(usize, u64)> {
-    cached_tools(entry, cache).map(|tools| (tools.len(), cache.mtime))
+    cache
+        .cache
+        .get_timed(&entry.name, &toolcache::identity(entry))
+        .map(|(tools, checked_at)| (tools.len(), if checked_at == 0 { cache.mtime } else { checked_at }))
 }
 
 fn load_cache(home: &Path) -> CacheFacts {
@@ -922,6 +928,7 @@ fn upsert_status(entry: &ServerEntry, ok: bool, tools: usize, error: String, log
     let Ok(home) = crate::gray_home() else {
         return;
     };
+    let _write = STATUS_WRITE.lock().unwrap_or_else(|e| e.into_inner());
     let mut statuses = load_statuses(&home);
     statuses.servers.insert(
         entry.name.clone(),

@@ -11,6 +11,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -29,7 +30,7 @@ pub struct CachedTool {
 #[derive(Debug, Default)]
 pub struct ToolCache {
     /// server name → (identity, tools)
-    servers: HashMap<String, (String, Vec<CachedTool>)>,
+    servers: HashMap<String, (String, Vec<CachedTool>, u64)>,
 }
 
 /// Identity input for a cache entry: `sha256(name \0 raw)`. `raw` is the
@@ -84,31 +85,39 @@ impl ToolCache {
                             .collect()
                     })
                     .unwrap_or_default();
-                servers.insert(name.clone(), (identity.to_string(), tools));
+                let checked_at = entry.get("checked_at").and_then(Value::as_u64).unwrap_or(0);
+                servers.insert(name.clone(), (identity.to_string(), tools, checked_at));
             }
         }
         Self { servers }
     }
 
     pub fn get(&self, server: &str, identity: &str) -> Option<&Vec<CachedTool>> {
-        let (id, tools) = self.servers.get(server)?;
+        let (id, tools, _) = self.servers.get(server)?;
         (id == identity && !tools.is_empty()).then_some(tools)
+    }
+
+    pub fn get_timed(&self, server: &str, identity: &str) -> Option<(&Vec<CachedTool>, u64)> {
+        let (id, tools, checked_at) = self.servers.get(server)?;
+        (id == identity && !tools.is_empty()).then_some((tools, *checked_at))
     }
 
     /// Replace one server's entry; `None` tools removes it (a connected
     /// server exposing zero tools caches an explicit empty set so the
     /// next boot doesn't spawn it just to re-learn that).
     pub fn set(&mut self, server: &str, identity: String, tools: Vec<CachedTool>) {
-        self.servers.insert(server.to_string(), (identity, tools));
+        let checked_at = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+        self.servers.insert(server.to_string(), (identity, tools, checked_at));
     }
 
     pub fn save(&self, path: &Path) {
         let mut servers = serde_json::Map::new();
-        for (name, (identity, tools)) in &self.servers {
+        for (name, (identity, tools, checked_at)) in &self.servers {
             servers.insert(
                 name.clone(),
                 json!({
                     "identity": identity,
+                    "checked_at": checked_at,
                     "tools": tools.iter().map(|t| json!({
                         "mcp": t.mcp, "raw": t.raw, "def": t.def,
                     })).collect::<Vec<_>>(),
