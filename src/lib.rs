@@ -16,6 +16,7 @@ pub mod convert;
 pub mod doctor;
 pub mod hub;
 pub mod names;
+pub mod page;
 pub mod server;
 pub mod sidecar;
 pub mod slim;
@@ -55,7 +56,7 @@ pub fn manifest() -> serde_json::Value {
             .collect::<Vec<_>>(),
         "capabilities": ["host.ask"],
         "hooks": [],
-        "pages": [crate::bots::page::declared()],
+        "pages": [crate::page::declared(), crate::bots::page::declared()],
     })
 }
 

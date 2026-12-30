@@ -257,7 +257,11 @@ impl Hub {
                 }
                 Err(e) => {
                     log::warn!("{}: connect failed (attempt {}): {e:#}", entry.name, attempt + 1);
-                    self.set_state(&entry.name, State::Failed { error: format!("{e:#}") });
+                    let error = format!("{e:#}");
+                    self.set_state(&entry.name, State::Failed { error: error.clone() });
+                    if self.cache_path.read().unwrap().is_some() {
+                        crate::page::record_failed(&entry, &error, Vec::new());
+                    }
                     let delay = self.backoff_base.saturating_mul(1u32 << attempt.min(6)).min(MAX_BACKOFF);
                     tokio::time::sleep(delay).await;
                 }
@@ -281,7 +285,13 @@ impl Hub {
                 Ok(t) => t,
                 Err(e) => {
                     log::warn!("{server}: tools/list failed: {e:#}");
-                    self.set_state(&server, State::Failed { error: format!("tools/list: {e:#}") });
+                    let error = format!("tools/list: {e:#}");
+                    self.set_state(&server, State::Failed { error: error.clone() });
+                    if self.cache_path.read().unwrap().is_some()
+                        && let Some(entry) = self.servers.read().unwrap().iter().find(|s| s.name == server).cloned()
+                    {
+                        crate::page::record_failed(&entry, &error, Vec::new());
+                    }
                     continue;
                 }
             };
@@ -339,9 +349,11 @@ impl Hub {
         };
         let entry = self.servers.read().unwrap().iter().find(|s| s.name == server).cloned();
         let Some(entry) = entry else { return };
+        let count = tools.len();
         let mut cache = crate::toolcache::ToolCache::load(&path);
         cache.set(server, crate::toolcache::identity(&entry), tools);
         cache.save(&path);
+        crate::page::record_reached(&entry, count);
     }
 
     pub fn tools(&self) -> Vec<Value> {

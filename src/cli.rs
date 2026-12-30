@@ -72,6 +72,11 @@ pub enum Cmd {
     },
     /// Serve gray itself as an MCP server on stdio.
     Serve,
+    #[command(hide = true)]
+    Page {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     Bots {
         #[command(subcommand)]
         cmd: crate::bots::cli::BotsCmd,
@@ -133,6 +138,10 @@ pub async fn run(args: Vec<String>) -> anyhow::Result<()> {
             println!("{}", crate::doctor::report(&cwd, deep, name.as_deref()).await)
         }
         Cmd::Serve => crate::server::serve_stdio().await?,
+        Cmd::Page { args } => {
+            let home = crate::gray_home()?;
+            crate::page::run(&home, &args).await?;
+        }
         Cmd::Bots { cmd } => crate::bots::cli::run(cmd).await?,
     }
     Ok(())

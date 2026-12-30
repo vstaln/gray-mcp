@@ -419,6 +419,12 @@ pub async fn run() -> anyhow::Result<()> {
         hub.set_cache_path(cp);
     }
     hub.start().await;
+    let reload_home = crate::gray_home().ok();
+    if let Some(home) = &reload_home {
+        let _ = std::fs::remove_file(crate::page::reload_request_path(home));
+    }
+    let mut reload_tick = tokio::time::interval(std::time::Duration::from_millis(500));
+    reload_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     let (tx, mut frames) = mpsc::unbounded_channel::<Value>();
     std::thread::spawn(move || {
@@ -481,6 +487,17 @@ pub async fn run() -> anyhow::Result<()> {
                     break;
                 }
                 io.notify("host/tools_changed", json!({}));
+            }
+            _ = reload_tick.tick() => {
+                let Some(home) = reload_home.clone() else { continue };
+                if let Some(id) = crate::page::take_reload_request(&home) {
+                    let hub = Arc::clone(&hub);
+                    let cwd = cwd.clone();
+                    tokio::spawn(async move {
+                        reload(&hub, &cwd).await;
+                        crate::page::finish_reload(&home, &id);
+                    });
+                }
             }
         }
     }

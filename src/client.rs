@@ -1,7 +1,8 @@
 //! One MCP connection (stdio child process or streamable HTTP) built on rmcp.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, anyhow};
@@ -12,6 +13,7 @@ use rmcp::transport::{
 };
 use rmcp::{ClientHandler, ServiceExt};
 use serde_json::Value;
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::config::{ServerEntry, Transport};
@@ -32,6 +34,8 @@ impl ClientHandler for Handler {
     }
 }
 
+pub type LogBuffer = Arc<Mutex<VecDeque<String>>>;
+
 pub struct McpClient {
     service: RunningService<RoleClient, Handler>,
     pub server: String,
@@ -40,6 +44,22 @@ pub struct McpClient {
 impl McpClient {
     /// Spawn/connect and finish the MCP handshake, all within `entry.timeout`.
     pub async fn connect(entry: &ServerEntry, changed: UnboundedSender<String>) -> anyhow::Result<Self> {
+        Self::connect_inner(entry, changed, None).await
+    }
+
+    pub async fn connect_with_logs(
+        entry: &ServerEntry,
+        changed: UnboundedSender<String>,
+        logs: LogBuffer,
+    ) -> anyhow::Result<Self> {
+        Self::connect_inner(entry, changed, Some(logs)).await
+    }
+
+    async fn connect_inner(
+        entry: &ServerEntry,
+        changed: UnboundedSender<String>,
+        capture: Option<LogBuffer>,
+    ) -> anyhow::Result<Self> {
         let handler = Handler { server: entry.name.clone(), changed };
         let fut = async {
             match &entry.transport {
@@ -51,10 +71,22 @@ impl McpClient {
                         cmd.envs(load_env_file(f)?);
                     }
                     cmd.envs(env);
-                    let (proc, _stderr) = TokioChildProcess::builder(cmd)
-                        .stderr(Stdio::null())
+                    let (proc, stderr) = TokioChildProcess::builder(cmd)
+                        .stderr(if capture.is_some() { Stdio::piped() } else { Stdio::null() })
                         .spawn()
                         .with_context(|| format!("spawning {command}"))?;
+                    if let (Some(lines), Some(stderr)) = (capture.clone(), stderr) {
+                        tokio::spawn(async move {
+                            let mut reader = BufReader::new(stderr).lines();
+                            while let Ok(Some(line)) = reader.next_line().await {
+                                let mut lines = lines.lock().unwrap_or_else(|e| e.into_inner());
+                                if lines.len() >= 20 {
+                                    lines.pop_front();
+                                }
+                                lines.push_back(line.chars().take(500).collect());
+                            }
+                        });
+                    }
                     handler.serve(proc).await.map_err(|e| anyhow!("{e}"))
                 }
                 Transport::Http { url, headers } => {
