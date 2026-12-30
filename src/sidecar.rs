@@ -39,7 +39,9 @@ impl Io {
 
     fn write(&self, frame: &Value) {
         let mut out = self.out.lock().unwrap_or_else(|e| e.into_inner());
-        if let Err(e) = writeln!(out, "{frame}").and_then(|_| out.flush()) {
+        if let Err(e) = writeln!(out, "{frame}").and_then(|_| out.flush())
+            && e.kind() != std::io::ErrorKind::BrokenPipe
+        {
             log::warn!("stdout write failed: {e}");
         }
     }
