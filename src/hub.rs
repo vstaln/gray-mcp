@@ -384,16 +384,21 @@ impl Hub {
         let Some(entry) = entry else {
             return json!({"configured": false, "state": "unknown"});
         };
-        let label = match self.state_of(&entry.name) {
-            Some(State::Pending) => "pending",
-            Some(State::Ready { .. }) => "ready",
-            Some(State::Failed { .. }) => "failed",
-            Some(State::Denied) => "denied",
-            Some(State::Disabled) => "disabled",
-            Some(State::Dormant) => "dormant",
-            Some(State::Connecting) | None => "connecting",
+        let (label, tools) = match self.state_of(&entry.name) {
+            Some(State::Pending) => ("pending", None),
+            Some(State::Ready { tools }) => ("ready", Some(tools)),
+            Some(State::Failed { .. }) => ("failed", None),
+            Some(State::Denied) => ("denied", None),
+            Some(State::Disabled) => ("disabled", None),
+            Some(State::Dormant) => ("dormant", None),
+            Some(State::Connecting) | None => ("connecting", None),
         };
-        json!({"configured": true, "name": entry.name, "state": label, "timeout": entry.timeout.as_secs()})
+        let mut out =
+            json!({"configured": true, "name": entry.name, "state": label, "timeout": entry.timeout.as_secs()});
+        if let Some(tools) = tools {
+            out["tools"] = json!(tools);
+        }
+        out
     }
 
     async fn wait_ready(&self, server: &str, timeout: Duration) -> bool {
