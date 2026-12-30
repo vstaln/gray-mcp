@@ -18,7 +18,6 @@ pub mod hub;
 pub mod names;
 pub mod server;
 pub mod sidecar;
-pub mod slim;
 pub mod toolcache;
 
 /// Manifest name: the host forwards `gray mcp ...` to this binary.
@@ -39,14 +38,12 @@ pub const COMPLETION: &[(&str, &str)] = &[
     ("bots", "let other AI assistants message gray"),
 ];
 
-/// The `plugin/manifest` reply. Tools are deliberately empty: the live set
-/// arrives through `plugin/tools`.
 pub fn manifest() -> serde_json::Value {
     serde_json::json!({
         "name": PLUGIN_NAME,
         "version": env!("CARGO_PKG_VERSION"),
         "protocol": PROTOCOL,
-        "tools": [],
+        "tools": [crate::doctor::tool_def()],
         "description": "connect MCP servers and their tools",
         "commands": COMMANDS,
         "completion": COMPLETION

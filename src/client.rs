@@ -32,6 +32,17 @@ impl ClientHandler for Handler {
     }
 }
 
+#[derive(Debug)]
+pub struct CallTimeout(pub u64);
+
+impl std::fmt::Display for CallTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "tool call timed out after {}s", self.0)
+    }
+}
+
+impl std::error::Error for CallTimeout {}
+
 pub struct McpClient {
     service: RunningService<RoleClient, Handler>,
     pub server: String,
@@ -92,7 +103,7 @@ impl McpClient {
         }
         match tokio::time::timeout(timeout, self.service.call_tool(params)).await {
             Ok(r) => r.map_err(|e| anyhow!("{e}")),
-            Err(_) => Err(anyhow!("timed out after {}s", timeout.as_secs())),
+            Err(_) => Err(CallTimeout(timeout.as_secs()).into()),
         }
     }
 

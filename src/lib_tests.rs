@@ -5,7 +5,9 @@ fn manifest_has_required_shape() {
     let m = manifest();
     assert_eq!(m["name"], "mcp");
     assert_eq!(m["protocol"], "1.3");
-    assert_eq!(m["tools"], serde_json::json!([]));
+    let tools = m["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0]["name"], "mcp_doctor");
     assert_eq!(m["commands"], serde_json::json!(["/mcp", "/bots"]));
     let caps = m["capabilities"].as_array().unwrap();
     assert!(caps.contains(&serde_json::json!("host.ask")));

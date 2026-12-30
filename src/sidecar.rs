@@ -39,7 +39,9 @@ impl Io {
 
     fn write(&self, frame: &Value) {
         let mut out = self.out.lock().unwrap_or_else(|e| e.into_inner());
-        if let Err(e) = writeln!(out, "{frame}").and_then(|_| out.flush()) {
+        if let Err(e) = writeln!(out, "{frame}").and_then(|_| out.flush())
+            && e.kind() != std::io::ErrorKind::BrokenPipe
+        {
             log::warn!("stdout write failed: {e}");
         }
     }
@@ -109,6 +111,10 @@ pub async fn handle(req: &Value, hub: &Arc<Hub>, io: &Io, cwd: &Path) -> Option<
             let name = params.get("name").and_then(Value::as_str).unwrap_or("");
             let args = params.get("args").cloned().unwrap_or_else(|| json!({}));
             if name == "mcp_doctor" {
+                if args.get("state").and_then(Value::as_bool) == Some(true) {
+                    let server = args.get("name").and_then(Value::as_str).unwrap_or("");
+                    return Some(json!({"content": hub.probe(server).to_string()}));
+                }
                 let cwd = params
                     .get("session")
                     .and_then(|s| s.get("cwd"))
@@ -119,8 +125,6 @@ pub async fn handle(req: &Value, hub: &Arc<Hub>, io: &Io, cwd: &Path) -> Option<
                 Some(crate::doctor::call(&args, &cwd).await)
             } else if let Some(out) = crate::bots::tools::call(name, &args).await {
                 Some(out)
-            } else if name == crate::slim::SCHEMA_TOOL {
-                Some(hub.schema(&args))
             } else {
                 Some(hub.call(name, args).await)
             }

@@ -74,6 +74,7 @@ pub struct Hub {
     states: RwLock<BTreeMap<String, State>>,
     table: RwLock<BTreeMap<String, (String, String)>>,
     defs: RwLock<Vec<Value>>,
+    rebuild_lock: tokio::sync::Mutex<()>,
     changed_tx: watch::Sender<u64>,
     /// Sender handed to connections so they can report `tools/list_changed`;
     /// set by `start`, used by `start_server`.
@@ -124,6 +125,7 @@ impl Hub {
             states: RwLock::new(states),
             table: RwLock::new(BTreeMap::new()),
             defs: RwLock::new(Vec::new()),
+            rebuild_lock: tokio::sync::Mutex::new(()),
             changed_tx,
             notify_tx: RwLock::new(None),
             cache_path: RwLock::new(None),
@@ -164,15 +166,34 @@ impl Hub {
         if self.state_of(server) != Some(State::Connecting) {
             return;
         }
+        let timeout_secs = self
+            .servers
+            .read()
+            .unwrap()
+            .iter()
+            .find(|s| s.name == server)
+            .map(|s| s.timeout.as_secs() + 5)
+            .unwrap_or(crate::config::DEFAULT_TIMEOUT_SECS + 5);
+        let tools: Vec<crate::toolcache::CachedTool> = tools
+            .iter()
+            .map(|t| {
+                let mut def = t.def.clone();
+                def["timeout_secs"] = json!(timeout_secs);
+                if def.get("cli_aliases").is_none() {
+                    def["cli_aliases"] = json!(names::cli_aliases(server, &t.raw, &t.mcp));
+                }
+                crate::toolcache::CachedTool { mcp: t.mcp.clone(), raw: t.raw.clone(), def }
+            })
+            .collect();
         {
             let mut table = self.table.write().unwrap();
             let mut defs = self.defs.write().unwrap();
-            for t in tools {
+            for t in &tools {
                 table.insert(t.mcp.clone(), (server.to_string(), t.raw.clone()));
                 defs.push(t.def.clone());
             }
         }
-        self.seeds.write().unwrap().insert(server.to_string(), tools.to_vec());
+        self.seeds.write().unwrap().insert(server.to_string(), tools);
         self.set_state(server, State::Dormant);
     }
 
@@ -251,7 +272,6 @@ impl Hub {
                         return;
                     }
                     self.conns.write().unwrap().insert(entry.name.clone(), conn);
-                    self.set_state(&entry.name, State::Ready { tools: 0 });
                     self.rebuild().await;
                     return;
                 }
@@ -268,6 +288,7 @@ impl Hub {
     /// Re-list every connected server and rebuild table + defs; bumps the
     /// watch channel only when the model-facing defs actually changed.
     pub async fn rebuild(&self) {
+        let _rebuild = self.rebuild_lock.lock().await;
         let order: Vec<String> = self.servers.read().unwrap().iter().map(|s| s.name.clone()).collect();
         let conns: Vec<(String, Arc<dyn Conn>)> = {
             let map = self.conns.read().unwrap();
@@ -276,6 +297,7 @@ impl Hub {
         let mut taken = HashSet::new();
         let mut table = BTreeMap::new();
         let mut defs = Vec::new();
+        let mut ready = Vec::new();
         for (server, conn) in conns {
             let tools = match conn.list_tools().await {
                 Ok(t) => t,
@@ -285,7 +307,15 @@ impl Hub {
                     continue;
                 }
             };
-            self.set_state(&server, State::Ready { tools: tools.len() });
+            ready.push((server.clone(), tools.len()));
+            let timeout_secs = self
+                .servers
+                .read()
+                .unwrap()
+                .iter()
+                .find(|s| s.name == server)
+                .map(|s| s.timeout.as_secs() + 5)
+                .unwrap_or(crate::config::DEFAULT_TIMEOUT_SECS + 5);
             let mut records = Vec::with_capacity(tools.len());
             for t in tools {
                 let name = names::tool_name(&server, &t.name, &mut taken);
@@ -294,6 +324,8 @@ impl Hub {
                     "name": name,
                     "description": t.description.as_deref().unwrap_or(""),
                     "parameters": names::fix_schema(Some(t.schema_as_json_value())),
+                    "timeout_secs": timeout_secs,
+                    "cli_aliases": names::cli_aliases(&server, &t.name, &name),
                 });
                 if t.annotations.as_ref().and_then(|a| a.read_only_hint) == Some(true) {
                     def["read_only"] = json!(true);
@@ -326,6 +358,9 @@ impl Hub {
                 true
             }
         };
+        for (server, tools) in ready {
+            self.set_state(&server, State::Ready { tools });
+        }
         if changed {
             self.changed_tx.send_modify(|v| *v += 1);
         }
@@ -345,24 +380,45 @@ impl Hub {
     }
 
     pub fn tools(&self) -> Vec<Value> {
-        let table = self.table.read().unwrap();
-        let (mut defs, slimmed) =
-            crate::slim::publish(&self.defs.read().unwrap(), |n| table.get(n).map(|(s, _)| s.clone()));
-        if slimmed {
-            defs.push(crate::slim::schema_tool_def());
-        }
-        defs
+        self.defs.read().unwrap().clone()
     }
 
-    pub fn schema(&self, args: &Value) -> Value {
-        let tool = args.get("tool").and_then(Value::as_str).unwrap_or("");
-        let defs = self.defs.read().unwrap();
-        match defs.iter().find(|d| d.get("name").and_then(Value::as_str) == Some(tool)) {
-            Some(d) => json!({ "content": serde_json::to_string_pretty(&json!({
-                "description": d.get("description"),
-                "parameters": d.get("parameters"),
-            })).unwrap_or_default() }),
-            None => error_reply(format!("unknown tool {tool}")),
+    pub fn probe(&self, name: &str) -> Value {
+        let clean = names::sanitise(name);
+        let entry =
+            self.servers.read().unwrap().iter().find(|s| s.name == name || names::sanitise(&s.name) == clean).cloned();
+        let Some(entry) = entry else {
+            return json!({"configured": false, "state": "unknown"});
+        };
+        let (label, tools) = match self.state_of(&entry.name) {
+            Some(State::Pending) => ("pending", None),
+            Some(State::Ready { tools }) => ("ready", Some(tools)),
+            Some(State::Failed { .. }) => ("failed", None),
+            Some(State::Denied) => ("denied", None),
+            Some(State::Disabled) => ("disabled", None),
+            Some(State::Dormant) => ("dormant", None),
+            Some(State::Connecting) | None => ("connecting", None),
+        };
+        let mut out =
+            json!({"configured": true, "name": entry.name, "state": label, "timeout": entry.timeout.as_secs()});
+        if let Some(tools) = tools {
+            out["tools"] = json!(tools);
+        }
+        out
+    }
+
+    async fn wait_ready(&self, server: &str, timeout: Duration) -> bool {
+        let wait_until = tokio::time::Instant::now() + timeout;
+        loop {
+            match self.state_of(server) {
+                Some(State::Ready { .. }) => return true,
+                Some(State::Failed { .. }) | Some(State::Denied) | Some(State::Disabled) => return false,
+                _ => {}
+            }
+            if tokio::time::Instant::now() >= wait_until {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
 
@@ -370,31 +426,6 @@ impl Hub {
     pub async fn call(self: &Arc<Self>, mcp_name: &str, args: Value) -> Value {
         let Some((server, tool)) = self.table.read().unwrap().get(mcp_name).cloned() else {
             return error_reply(format!("unknown tool {mcp_name}"));
-        };
-        // Dormant servers spawn on first use: `start_server` kicks the
-        // connect loop, then we wait for Ready/Failed before the call.
-        if self.conns.read().unwrap().get(&server).is_none() {
-            if self.state_of(&server) == Some(State::Dormant) {
-                self.start_server(&server).await;
-            }
-            let wait_until = tokio::time::Instant::now() + Duration::from_secs(30);
-            loop {
-                match self.state_of(&server) {
-                    Some(State::Ready { .. }) => break,
-                    Some(State::Failed { .. }) | Some(State::Denied) | Some(State::Disabled) => {
-                        return error_reply(format!("{server}: not connected"));
-                    }
-                    _ => {}
-                }
-                if tokio::time::Instant::now() >= wait_until {
-                    return error_reply(format!("{server}: connect timed out"));
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        }
-        let conn = self.conns.read().unwrap().get(&server).cloned();
-        let Some(conn) = conn else {
-            return error_reply(format!("{server}: not connected"));
         };
         let timeout = self
             .servers
@@ -404,9 +435,46 @@ impl Hub {
             .find(|s| s.name == server)
             .map(|s| s.timeout)
             .unwrap_or(Duration::from_secs(crate::config::DEFAULT_TIMEOUT_SECS));
-        match conn.call(&tool, args, timeout).await {
+        // Dormant servers spawn on first use: `start_server` kicks the
+        // connect loop, then we wait for Ready/Failed before the call.
+        if self.conns.read().unwrap().get(&server).is_none() {
+            if self.state_of(&server) == Some(State::Dormant) {
+                self.start_server(&server).await;
+            }
+            if !self.wait_ready(&server, timeout).await {
+                return error_reply(match self.state_of(&server) {
+                    Some(State::Connecting) | Some(State::Dormant) => format!("{server}: still connecting"),
+                    _ => format!("{server}: not connected"),
+                });
+            }
+        }
+        let conn = self.conns.read().unwrap().get(&server).cloned();
+        let Some(conn) = conn else {
+            return error_reply(format!("{server}: not connected"));
+        };
+        match conn.call(&tool, args.clone(), timeout).await {
             Ok(r) => convert::to_reply(&r),
-            Err(e) => error_reply(format!("{server}/{tool}: {e:#}")),
+            Err(e) => {
+                if e.downcast_ref::<crate::client::CallTimeout>().is_some()
+                    || !matches!(self.state_of(&server), Some(State::Ready { .. }))
+                {
+                    return error_reply(format!("{server}/{tool}: {e:#}"));
+                }
+                conn.close().await;
+                self.conns.write().unwrap().remove(&server);
+                self.set_state(&server, State::Connecting);
+                self.start_server(&server).await;
+                if !self.wait_ready(&server, timeout).await {
+                    return error_reply(format!("{server}/{tool}: {e:#}"));
+                }
+                let Some(conn) = self.conns.read().unwrap().get(&server).cloned() else {
+                    return error_reply(format!("{server}: not connected"));
+                };
+                match conn.call(&tool, args, timeout).await {
+                    Ok(r) => convert::to_reply(&r),
+                    Err(e) => error_reply(format!("{server}/{tool}: {e:#}")),
+                }
+            }
         }
     }
 

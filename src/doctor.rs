@@ -254,7 +254,8 @@ pub fn tool_def() -> Value {
             "type": "object",
             "properties": {
                 "name": { "type": "string", "description": "Check only this server." },
-                "deep": { "type": "boolean", "description": "Also launch each stdio server and list its tools." }
+                "deep": { "type": "boolean", "description": "Also launch each stdio server and list its tools." },
+                "state": { "type": "boolean", "description": "Return the live server state as machine-readable JSON." }
             }
         }
     })
