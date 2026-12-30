@@ -31,6 +31,21 @@ pub fn tool_name(server: &str, tool: &str, taken: &mut HashSet<String>) -> Strin
     }
 }
 
+pub fn cli_aliases(server: &str, raw: &str, mcp: &str) -> Vec<String> {
+    let mut out = vec![raw.to_string()];
+    let clean = sanitise(raw);
+    if !out.contains(&clean) {
+        out.push(clean);
+    }
+    let prefix = format!("{PREFIX}{}__", sanitise(server));
+    if let Some(tail) = mcp.strip_prefix(&prefix)
+        && !out.iter().any(|a| a == tail)
+    {
+        out.push(tail.to_string());
+    }
+    out
+}
+
 /// The schema gray/LLM providers accept: an object with `properties`.
 /// Non-object schemas (or none) become the empty object schema; object
 /// schemas missing `properties` get an empty one.
