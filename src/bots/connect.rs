@@ -253,19 +253,32 @@ fn online(home: &Path, preset: &Preset, name: &str, title: &str) -> anyhow::Resu
             bot.asked_at = Some(now_secs());
             bot.last_seen_at = None;
             bot.oauth_tokens.clear();
+            bot.unprove();
         }
         Ok(())
     })?;
     let url = format!("{base}/mcp");
-    let copied = copy(&url);
-    let opened = preset.open.as_deref().filter(|u| u.starts_with("https://")).is_some_and(open);
-    let first = match (copied, opened) {
+    let said = preset.say.replace("{url}", &url);
+    let copied = copy(if said.is_empty() { &url } else { &said });
+    if !said.is_empty() {
+        let first = match (copied, opened(preset)) {
+            (true, true) => format!("Gray copied what to say and opened {title}."),
+            (true, false) => format!("Gray copied what to say. Open {title}."),
+            (false, _) => format!("In {title}, say: {said}"),
+        };
+        return Ok(format!("{first} {} Then press Allow on Gray's Bots page.", preset.paste).replace("  ", " "));
+    }
+    let first = match (copied, opened(preset)) {
         (true, true) => format!("Gray copied its address and opened {title}."),
         (true, false) => format!("Gray copied its address. Open {title}."),
         (false, true) => format!("Gray opened {title}. Its address is {url}"),
         (false, false) => format!("Open {title}. Gray's address is {url}"),
     };
     Ok(format!("{first} {} Then press Allow on Gray's Bots page.", preset.paste).replace("  ", " "))
+}
+
+fn opened(preset: &Preset) -> bool {
+    preset.open.as_deref().filter(|u| u.starts_with("https://")).is_some_and(open)
 }
 
 fn copy(text: &str) -> bool {

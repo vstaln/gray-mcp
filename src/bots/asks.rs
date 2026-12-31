@@ -26,6 +26,12 @@ pub struct Ask {
     pub updated_at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub told_at: Option<u64>,
 }
 
 fn read(home: &Path) -> anyhow::Result<Vec<Ask>> {
@@ -53,6 +59,16 @@ fn update<T>(home: &Path, change: impl FnOnce(&mut Vec<Ask>) -> anyhow::Result<T
 }
 
 pub fn create(home: &Path, bot: &str, text: &str) -> anyhow::Result<Ask> {
+    create_with(home, bot, text, None, None)
+}
+
+pub fn create_with(
+    home: &Path,
+    bot: &str,
+    text: &str,
+    from: Option<String>,
+    test: Option<String>,
+) -> anyhow::Result<Ask> {
     let now = now_secs();
     let ask = Ask {
         id: random_token("ask_", 8)?,
@@ -62,6 +78,9 @@ pub fn create(home: &Path, bot: &str, text: &str) -> anyhow::Result<Ask> {
         created_at: now,
         updated_at: now,
         answer: None,
+        from,
+        test,
+        told_at: None,
     };
     update(home, |asks| {
         asks.push(ask.clone());
@@ -77,6 +96,10 @@ pub fn answer(home: &Path, bot: &str, id: &str, answer: &str) -> anyhow::Result<
             .iter_mut()
             .find(|a| a.id == id && a.bot == bot && a.status == AskStatus::Waiting)
             .ok_or_else(|| anyhow!("You have no waiting question with that id."))?;
+        ensure!(
+            ask.test.as_deref().is_none_or(|word| answer.contains(word)),
+            "That is not the word the test asked for."
+        );
         ask.status = AskStatus::Answered;
         ask.answer = Some(answer.to_string());
         ask.updated_at = now_secs();
@@ -96,9 +119,28 @@ pub fn cancel(home: &Path, id: &str) -> anyhow::Result<Ask> {
     })
 }
 
+pub fn cancel_where(home: &Path, which: impl Fn(&Ask) -> bool) -> anyhow::Result<()> {
+    update(home, |asks| {
+        for ask in asks.iter_mut().filter(|a| a.status == AskStatus::Waiting && which(a)) {
+            ask.status = AskStatus::Cancelled;
+            ask.updated_at = now_secs();
+        }
+        Ok(())
+    })
+}
+
+pub fn told(home: &Path, which: impl Fn(&Ask) -> bool) -> anyhow::Result<()> {
+    update(home, |asks| {
+        for ask in asks.iter_mut().filter(|a| a.status == AskStatus::Waiting && a.told_at.is_none() && which(a)) {
+            ask.told_at = Some(now_secs());
+        }
+        Ok(())
+    })
+}
+
 pub fn forget(home: &Path, bot: &str) -> anyhow::Result<()> {
     update(home, |asks| {
-        asks.retain(|a| a.bot != bot);
+        asks.retain(|a| a.bot != bot && a.from.as_deref() != Some(bot));
         Ok(())
     })
 }

@@ -217,6 +217,22 @@ it copies Gray's public address and opens the bot's website. A preset may add
 `hosts` (other sites the bot signs in from), `paste` (where the address goes)
 and `copy` (a line to copy in place of the steps), using `{url}`, `{token}`, `{name}`, `{secret}` and `{wake_url}`.
 
+`say` replaces the address with a sentence to paste into the bot's own chat,
+and `wake_tell` is what `gray_setup` tells the bot about being woken.
+
+**Setting up.** A connected bot calls `gray_setup`, which tells it what to do
+next until Gray can wake it. Gray then sends a test question, and the Bots page
+says Connected only after the bot has answered it. A bot can register its own
+public https webhook with `register_wake_webhook`. Muse uses
+`register_wake_check`, which gives it a hook script that asks
+`GET /mcp/check` once a minute whether anything is new. A bot that nothing can
+wake sets `checks_itself` and reads its messages on its own schedule. Gray
+sends no email, so bots that can only be woken by email check by themselves.
+
+**Linking bots.** Link on a bot's page lets two bots ask each other questions
+with `bot_ask_bot`, without your approval and at most 30 an hour for each bot.
+Bots you have not linked cannot see or reach each other.
+
 **Asking.** In a session, Gray has `bots_list`, `bots_ask` and `bots_read`.
 The bot answers with `bot_answer`, and only for questions asked of it.
 Answers are passed to the model as untrusted data and never start a turn.

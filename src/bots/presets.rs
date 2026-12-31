@@ -55,6 +55,10 @@ pub struct Preset {
     pub hosts: Vec<String>,
     #[serde(default)]
     pub paste: String,
+    #[serde(default)]
+    pub say: String,
+    #[serde(default)]
+    pub wake_tell: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub copy: Option<String>,
 }

@@ -11,13 +11,14 @@ use crate::bots::asks::{self, Ask, AskStatus};
 use crate::bots::cli::{approve_oauth_request, deny_oauth_request, deny_request, redirect_host, send_outbound_message};
 use crate::bots::connect::{self, Found};
 use crate::bots::deliver::webhook_client;
+use crate::bots::link::{self, Stage};
 use crate::bots::presets::{self, OTHER, Place, Preset, Wake};
 use crate::bots::service;
 use crate::bots::setup::{effective_public_url, tunnel_commands};
 use crate::bots::store::{
     BotRecord, BotRequest, BotsConfig, PAIRING_TTL_SECS, PendingAuth, RequestStatus, add_bot, bots_dir, load_config,
-    load_oauth, load_queue, load_subscriptions, new_pairing_code, now_secs, remove_bot, rotate_bot, update_config,
-    validate_bot_name, visible_text, write_private,
+    load_oauth, load_queue, new_pairing_code, now_secs, remove_bot, rotate_bot, update_config, validate_bot_name,
+    visible_text, write_private,
 };
 
 const NOTE_TTL_SECS: u64 = 60;
@@ -184,6 +185,26 @@ async fn act(home: &Path, head: &str, args: &[String]) -> anyhow::Result<String>
             deny_oauth_request(home, arg(0)?)?;
             "Denied the sign-in.".into()
         }
+        "test" => {
+            let bot = bot_named(&load_config(home)?, arg(0)?)?.clone();
+            edit_bot(home, &bot.name, |b| b.tested_at = None)?;
+            let test = link::new_test(home, &bot)?;
+            let sent = tokio::time::timeout(SEND_WAIT, link::deliver(home, &bot, &test)).await.unwrap_or_default();
+            let title = &bot.display_name;
+            if sent.iter().any(|n| n.starts_with("delivered")) {
+                format!("Sent {title} a test. It shows as connected once it answers.")
+            } else {
+                format!("Left a test for {title}. It shows as connected once it checks for messages and answers.")
+            }
+        }
+        "pair" | "unpair" => {
+            let (one, two) = link::pair(home, arg(0)?, arg(1)?, head == "pair")?;
+            if head == "pair" {
+                format!("{one} and {two} can now ask each other questions.")
+            } else {
+                format!("{one} and {two} can no longer talk to each other.")
+            }
+        }
         "send" => send(home, arg(0)?, &args[1..].join(" ")).await?,
         other => return Err(anyhow!("this page has no action called {other}")),
     })
@@ -293,7 +314,7 @@ async fn send(home: &Path, name: &str, text: &str) -> anyhow::Result<String> {
     let cfg = load_config(home)?;
     let bot = bot_named(&cfg, name)?;
     let title = &bot.display_name;
-    let wakes = bot.webhook_url.is_some() || subscribed(home, bot);
+    let wakes = bot.webhook_url.is_some() || link::subscribed(home, bot);
     let later = format!("{title} will see it the next time it checks.");
     let Ok(done) = tokio::time::timeout(SEND_WAIT, send_outbound_message(home, name, text)).await else {
         return Ok(format!("Saved your message, but {title} did not respond in time. {later}"));
@@ -322,7 +343,7 @@ fn render_main(home: &Path) -> anyhow::Result<Value> {
     let bots: Vec<Value> = kinds
         .iter()
         .map(|(bot, preset)| {
-            let (mut detail, warn) = state(&cfg, bot, preset.as_ref(), &queue);
+            let (mut detail, warn) = state(home, &cfg, bot, preset.as_ref(), &queue);
             for ask in asked.iter().filter(|a| a.bot == bot.name && a.status == AskStatus::Waiting) {
                 detail.push_str(&format!("\nNo answer yet to \u{201c}{}\u{201d}", short(&ask.text, 120)));
             }
@@ -333,7 +354,7 @@ fn render_main(home: &Path) -> anyhow::Result<Value> {
             let moved = connect::moved(&cfg, bot);
             let actions = match (met(bot) && !moved, automatic) {
                 (false, _) if far => json!([
-                    online_button(&cfg, if moved { "Connect again" } else if bot.asked_at.is_none() { "Connect" } else { "Copy address again" }, &bot.name, moved || bot.asked_at.is_none()),
+                    online_button(&cfg, if moved { "Connect again" } else if bot.asked_at.is_none() { "Connect" } else { "Copy again" }, &bot.name, moved || bot.asked_at.is_none()),
                     {"label": "Details", "page": show},
                 ]),
                 (true, _) => {
@@ -555,7 +576,7 @@ fn render_bot(home: &Path, raw_name: &str) -> anyhow::Result<Value> {
     let queue = load_queue(home)?.requests;
     let running = service::listening(cfg.port);
     let title = &bot.display_name;
-    let (mut about, warn) = state(&cfg, bot, Some(&preset), &queue);
+    let (mut about, warn) = state(home, &cfg, bot, Some(&preset), &queue);
     if !running {
         about.push_str(" Bots are off, so it cannot reach Gray.");
     }
@@ -568,6 +589,16 @@ fn render_bot(home: &Path, raw_name: &str) -> anyhow::Result<Value> {
         sections.push(connect.clone());
     }
     sections.push(reach_section(home, bot, &preset));
+    let others: Vec<Value> =
+        cfg.bots.values().filter(|b| b.name != bot.name).map(|b| friend_row(home, bot, b)).collect();
+    if !others.is_empty() {
+        sections.push(json!({
+            "id": "friends",
+            "title": format!("Bots {title} can talk to"),
+            "text": "Linked bots can ask each other questions without your approval. You can read what they said on each bot's page.",
+            "rows": others,
+        }));
+    }
 
     let now = now_secs();
     let mut asked: Vec<Ask> = asks::load(home).into_iter().filter(|a| a.bot == bot.name).collect();
@@ -575,8 +606,8 @@ fn render_bot(home: &Path, raw_name: &str) -> anyhow::Result<Value> {
     let asked: Vec<Value> = asked.iter().take(RECENT).map(|a| ask_row(a, now)).collect();
     sections.push(json!({
         "id": "asks",
-        "title": "Questions from Gray",
-        "empty": format!("Gray has not asked {title} anything yet."),
+        "title": format!("Questions for {title}"),
+        "empty": format!("Nobody has asked {title} anything yet."),
         "rows": asked,
     }));
     let past: Vec<Value> = queue
@@ -596,6 +627,13 @@ fn render_bot(home: &Path, raw_name: &str) -> anyhow::Result<Value> {
         json!({"label": "Send a message", "edit": "", "hint": format!("Your message to {title}"), "save": "Send", "argv": ["bots", "page", "send", bot.name]}),
         json!({"label": "Remove", "confirm": "Remove it and end its access?", "argv": ["bots", "page", "remove", bot.name]}),
     ];
+    if running && met(bot) {
+        let tested = link::stage(home, bot) == Stage::Done;
+        actions.insert(
+            1,
+            json!({"label": if tested { "Test again" } else { "Test" }, "argv": ["bots", "page", "test", bot.name]}),
+        );
+    }
     if !running {
         actions.insert(0, json!({"label": "Turn bots on", "primary": true, "argv": ["bots", "page", "start"]}));
     }
@@ -619,11 +657,16 @@ fn connect_section(home: &Path, cfg: &BotsConfig, bot: &BotRecord, preset: &Pres
         if again {
             actions.push(json!({"label": "Disconnect", "confirm": "End its access until you connect it again?", "argv": ["bots", "page", "disconnect", bot.name]}));
         } else {
-            actions.push(online_button(cfg, "Copy address and open it", &bot.name, true));
+            let copies =
+                if preset.say.is_empty() { "Copy address and open it" } else { "Copy what to say and open it" };
+            actions.push(online_button(cfg, copies, &bot.name, true));
         }
         let rest = preset.steps.lines().skip_while(|l| !l.starts_with("When Gray asks")).skip(1).map(ended);
         let steps: Vec<String> = [
-            format!("Press the button below. Gray copies its address and opens {title}."),
+            match preset.say.is_empty() {
+                true => format!("Press the button below. Gray copies its address and opens {title}."),
+                false => format!("Press the button below. Gray copies what to say and opens {title}."),
+            },
             preset.paste.clone(),
             "When Gray asks, press Allow on the Bots page.".to_string(),
         ]
@@ -696,7 +739,12 @@ fn reach_section(home: &Path, bot: &BotRecord, preset: &Preset) -> Value {
     let mut actions = Vec::new();
     let mut text = if bot.webhook_url.is_some() {
         format!("Gray wakes {title} as soon as there is a message for it.")
-    } else if subscribed(home, bot) {
+    } else if bot.check_hash.is_some() {
+        match link::checking(bot) {
+            true => format!("{title} asks Gray for news about once a minute."),
+            false => format!("{title} was given a check to install, but Gray has not heard from it recently."),
+        }
+    } else if link::subscribed(home, bot) {
         format!("{title} asked to hear about new messages, so Gray tells it right away.")
     } else {
         match preset.wake {
@@ -823,7 +871,13 @@ fn signin(cfg: &BotsConfig, p: &PendingAuth) -> String {
     )
 }
 
-fn state(cfg: &BotsConfig, bot: &BotRecord, preset: Option<&Preset>, queue: &[BotRequest]) -> (String, bool) {
+fn state(
+    home: &Path,
+    cfg: &BotsConfig,
+    bot: &BotRecord,
+    preset: Option<&Preset>,
+    queue: &[BotRequest],
+) -> (String, bool) {
     let own = || queue.iter().filter(|r| r.bot == bot.name);
     if own().any(|r| r.status == RequestStatus::Pending) {
         return ("Waiting for your approval".into(), true);
@@ -844,8 +898,14 @@ fn state(cfg: &BotsConfig, bot: &BotRecord, preset: Option<&Preset>, queue: &[Bo
         );
     }
     let seen = match bot.last_seen_at {
-        Some(at) => format!("Connected, last seen {}.", ago(at, now_secs())),
-        None => "Connected.".into(),
+        Some(at) => format!("last seen {}", ago(at, now_secs())),
+        None => "not seen yet".into(),
+    };
+    let seen = match link::stage(home, bot) {
+        Stage::Done => format!("Connected, {seen}."),
+        Stage::Testing => format!("Signed in, {seen}. Waiting for {} to answer a test.", bot.display_name),
+        Stage::Failed => return (format!("Signed in, {seen}. {} did not answer the test.", bot.display_name), true),
+        Stage::Untested | Stage::WakeMissing => format!("Signed in, {seen}. Not tested yet."),
     };
     match own().next_back().map(|r| r.status) {
         Some(RequestStatus::Running) => (format!("{seen} Gray is working on its message."), false),
@@ -855,9 +915,10 @@ fn state(cfg: &BotsConfig, bot: &BotRecord, preset: Option<&Preset>, queue: &[Bo
 }
 
 fn ask_row(ask: &Ask, now: u64) -> Value {
+    let by = ask.from.as_ref().map_or_else(String::new, |f| format!(" by {f}"));
     let detail = match ask.status {
-        AskStatus::Waiting => format!("Asked {}, no answer yet", ago(ask.created_at, now)),
-        AskStatus::Answered => format!("Answered {}", ago(ask.updated_at, now)),
+        AskStatus::Waiting => format!("Asked{by} {}, no answer yet", ago(ask.created_at, now)),
+        AskStatus::Answered => format!("Asked{by}, answered {}", ago(ask.updated_at, now)),
         AskStatus::Cancelled => format!("Cancelled {}", ago(ask.updated_at, now)),
     };
     let title = short(&ask.text, 200);
@@ -869,6 +930,27 @@ fn ask_row(ask: &Ask, now: u64) -> Value {
         text.push(literal_block(answer));
     }
     json!({"id": format!("ask-{}", ask.id), "title": title, "detail": detail, "text": text.join("\n\n")})
+}
+
+fn friend_row(home: &Path, bot: &BotRecord, other: &BotRecord) -> Value {
+    let linked = bot.friends.contains(&other.name);
+    let action = if linked {
+        json!({"label": "Unlink", "argv": ["bots", "page", "unpair", bot.name, other.name]})
+    } else {
+        json!({
+            "label": "Link",
+            "confirm": format!("Let {} and {} talk without asking you?", bot.display_name, other.display_name),
+            "argv": ["bots", "page", "pair", bot.name, other.name],
+        })
+    };
+    json!({
+        "id": format!("friend-{}", other.name),
+        "logo": logo(presets::of(home, other).as_ref()),
+        "icon": "bot",
+        "title": other.display_name,
+        "detail": if linked { "Linked" } else { "Not linked" },
+        "actions": [action],
+    })
 }
 
 fn past_row(home: &Path, r: &BotRequest, now: u64) -> Value {
@@ -893,11 +975,6 @@ fn past_row(home: &Path, r: &BotRequest, now: u64) -> Value {
 
 fn met(bot: &BotRecord) -> bool {
     bot.last_seen_at.is_some() || bot.oauth_tokens.iter().any(|t| t.expires_at > now_secs())
-}
-
-fn subscribed(home: &Path, bot: &BotRecord) -> bool {
-    let subs = load_subscriptions(home).unwrap_or_default();
-    subs.items.values().any(|s| s.bot == bot.name && s.expires_at > now_secs())
 }
 
 fn needs_address(cfg: &BotsConfig, preset: &Preset) -> bool {
