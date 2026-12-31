@@ -4,6 +4,7 @@ pub mod connect;
 pub mod deliver;
 pub mod http;
 pub mod link;
+pub mod models;
 pub mod page;
 pub mod presets;
 pub mod service;

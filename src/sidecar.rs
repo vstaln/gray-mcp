@@ -153,6 +153,16 @@ pub async fn handle(req: &Value, hub: &Arc<Hub>, io: &Io, cwd: &Path) -> Option<
                 _ => json!({"text": command(&argv, hub, &cwd).await}),
             })
         }
+        "plugin/init" => Some(json!({})),
+        _ if method.starts_with("provider/") => match crate::bots::models::handle(method, &params).await {
+            Ok(result) => Some(result),
+            Err(e) => {
+                if let Some(id) = id {
+                    io.error(id, -32000, &e.to_string());
+                }
+                None
+            }
+        },
         "plugin/shutdown" => None,
         _ => {
             if let Some(id) = id {

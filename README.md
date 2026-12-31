@@ -233,6 +233,13 @@ sends no email, so bots that can only be woken by email check by themselves.
 with `bot_ask_bot`, without your approval and at most 30 an hour for each bot.
 Bots you have not linked cannot see or reach each other.
 
+**Chatting with a bot.** A bot that has passed its test appears in the model
+list under "Your bots". Choose it and each message you type goes to that bot,
+whose answer appears as the reply. Gray sends only your own words, without its
+tool list or notes, and the bot keeps its own memory of the chat. It cannot
+use Gray's tools. Gray waits up to 30 minutes for each answer, and Stop
+withdraws the question. Chat titles and summaries are never sent to a bot.
+
 **Asking.** In a session, Gray has `bots_list`, `bots_ask` and `bots_read`.
 The bot answers with `bot_answer`, and only for questions asked of it.
 Answers are passed to the model as untrusted data and never start a turn.

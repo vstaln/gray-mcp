@@ -605,6 +605,7 @@ dependencies = [
  "chrono",
  "clap",
  "form_urlencoded",
+ "futures",
  "getrandom 0.2.17",
  "hmac",
  "log",

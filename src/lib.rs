@@ -53,7 +53,8 @@ pub fn manifest() -> serde_json::Value {
             .iter()
             .map(|(arg, description)| serde_json::json!({"arg": arg, "description": description}))
             .collect::<Vec<_>>(),
-        "capabilities": ["host.ask"],
+        "capabilities": ["host.ask", "provider.credentials"],
+        "providers": [crate::bots::models::declared()],
         "hooks": [],
         "pages": [crate::bots::page::declared()],
     })
