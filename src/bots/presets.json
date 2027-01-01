@@ -56,6 +56,12 @@
    "service": {"speaks": "cursor", "url": "https://api.cursor.com", "keys": "https://grok.com/dashboard/api-keys", "steps": "Press Open the page for keys. Under User, press New API Key and allow running agents.\nCopy the key.\nCome back and press Save what I copied."},
    "paste": "In the MCP menu on that page, add a server called Gray and paste the address.",
    "steps": "In the cloud agents' MCP menu, add a server with the address {url}\nWhen Gray asks, press Allow on its Bots page."},
+  {"id": "poke", "name": "Poke", "aliases": [], "place": "online", "wake": "webhook", "open": "https://poke.com/", "open_ready": "https://poke.com/integrations/new?name=Gray&url={url}",
+   "paste": "Press Create Integration. If the form is empty, paste the address.",
+   "wake_url": "https://poke.com/api/v1/inbound-sms/webhook",
+   "wake_tell": "Ask the owner to make a key in Poke under Settings > Advanced, and to save it on your page under Bots in Gray.",
+   "wake_steps": "In Poke, open Settings > Advanced and make a key.",
+   "steps": "At poke.com/integrations/new, add an integration called Gray with the address {url}\nWhen Gray asks, press Allow on its Bots page.\nWhen it is connected, tell it: Set up Gray by calling its gray_setup tool, and follow it until it says done."},
   {"id": "other", "message": "Please connect yourself to Gray, my own assistant. Add a custom MCP server called Gray, not a plugin from a catalog, with this address: {url}\nIt signs in through my browser, so show me its sign-in page and do not ask me for a key. When the sign-in is done, call its gray_setup tool and follow it until its state is done. Then tell me in one line whether it worked.", "name": "Another bot", "aliases": [], "place": "computer", "wake": "checks",
    "steps": "Add a Streamable HTTP MCP server with the address {url} and the header `Authorization: Bearer {token}`. If the bot signs in instead, press Allow on Gray's Bots page."}
 ]

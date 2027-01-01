@@ -264,7 +264,7 @@ bot and starts the server. Then it depends on the bot:
 - Grok Bot: Gray opens it with a setup message typed, and you press Send.
 - Meta Muse and any other bot on this computer: Gray copies the message, and you
   send it in a chat with the bot.
-- Claude: Gray opens its connector form filled in. For ChatGPT and Manus, Gray
+- Claude and Poke: Gray opens their connector form filled in. For ChatGPT and Manus, Gray
   copies its address and opens the site.
 
 The message asks the bot to add Gray and sign in. Press Allow on the Bots page if
@@ -284,7 +284,7 @@ A preset may add `program`, `before`, `connect` (lists of arguments, never a she
 `input` (what each `connect` command reads), `connect_wake`, `wake_input`, `turn_off`,
 `turn_off_input`, `a2a` (its usual address), `calls_in`, `message` (the setup message),
 `open`, `open_ready` (an address that fills in `{message}` or `{url}`), `hosts` (other
-sites the bot signs in from), `wake_tell` (what `gray_setup` tells it about being woken), `paste` (where the address goes) and `copy` (a line to
+sites the bot signs in from), `wake_url` (its wake address, when it is the same for everyone), `wake_tell` (what `gray_setup` tells it about being woken), `paste` (where the address goes) and `copy` (a line to
 copy in place of the steps), using `{url}`, `{token}`, `{name}`, `{secret}` and
 `{wake_url}`. `service` says how Gray asks an online agent with a key: `speaks` (`devin`,
 `manus`, `jules` or `cursor`), `url`, `keys` (the page where keys are made), `steps`, and
