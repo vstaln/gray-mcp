@@ -22,6 +22,7 @@ const STATES: [(State, &str); 3] = [(State::Works, "works"), (State::Needs, "nee
 pub struct Heard {
     pub text: String,
     pub at: i64,
+    pub from: i64,
     pub state: State,
 }
 
@@ -45,10 +46,14 @@ pub fn plain(text: &str) -> String {
 }
 
 fn told(items: &[Value]) -> Heard {
-    let (mut said, mut state) = (None, State::Calm);
+    let (mut said, mut state, mut from, mut over) = (None, State::Calm, 0, true);
     for one in items {
         let text = one["text"].as_str().unwrap_or_default();
-        match one["kind"].as_str() {
+        let kind = one["kind"].as_str();
+        if std::mem::replace(&mut over, kind == Some("turn_end")) || kind == Some("user") {
+            from = one["at"].as_i64().unwrap_or_default();
+        }
+        match kind {
             Some("text") if !text.trim().is_empty() => {
                 (said, state) = (Some(one), if waits(text) { State::Needs } else { State::Calm });
             }
@@ -63,13 +68,14 @@ fn told(items: &[Value]) -> Heard {
         state = if fresh { State::Works } else { State::Stuck };
     }
     let text = said.and_then(|s| s["text"].as_str()).map(plain).unwrap_or_default();
-    Heard { text, at: at(said.or(last)), state }
+    Heard { text, at: at(said.or(last)), from, state }
 }
 
 fn read(said: &Value) -> Heard {
     Heard {
         text: said["text"].as_str().unwrap_or_default().into(),
         at: said["at"].as_i64().unwrap_or_default(),
+        from: said["from"].as_i64().unwrap_or_default(),
         state: STATES.iter().find(|s| said["state"] == s.1).map_or(State::Calm, |s| s.0),
     }
 }
@@ -85,7 +91,7 @@ pub fn news(home: &Path, bots: &[Bot]) -> anyhow::Result<HashMap<String, Heard>>
     for bot in bots.iter().filter(|b| b.has_chat(home)) {
         let Ok(about) = std::fs::metadata(bot.chat_file(home)) else { continue };
         let moved = about.modified().ok().and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok());
-        let stamp = json!([bot.session, moved.unwrap_or_default().as_micros() as u64, about.len()]);
+        let stamp = json!([2, bot.session, moved.unwrap_or_default().as_micros() as u64, about.len()]);
         chats.insert(bot.id.clone(), (bot.session.clone(), stamp));
     }
     let mut known = keep::read(&kept).unwrap_or_default();
@@ -103,7 +109,8 @@ pub fn news(home: &Path, bots: &[Bot]) -> anyhow::Result<HashMap<String, Heard>>
             let Some(name) = moved.get(id as usize).filter(|_| row["type"] == "result") else { continue };
             let heard = told(items);
             let state = STATES.iter().find(|s| s.0 == heard.state).map_or("", |s| s.1);
-            let row = json!({"stamp": chats[name].1, "text": heard.text, "at": heard.at, "state": state});
+            let row =
+                json!({"stamp": chats[name].1, "text": heard.text, "at": heard.at, "from": heard.from, "state": state});
             known.insert(name.clone(), row);
         }
         known.retain(|id, _| chats.contains_key(id));

@@ -142,7 +142,7 @@ fn outsiders(home: &Path, found: &Value) -> Vec<Shown> {
                 name,
                 status: text(&bot["status"]),
                 asleep: text(&bot["asleep"]),
-                heard: Heard { text: news::plain(&said), at, state },
+                heard: Heard { text: news::plain(&said), at, from: 0, state },
             }),
         });
     }
@@ -227,6 +227,7 @@ pub enum Act {
     Turn,
     Tab(&'static str),
     Set(&'static str, String),
+    Checker(String),
     Shuffle,
     Undo,
     All,
@@ -485,6 +486,10 @@ impl Wall {
                 }
             }
             Act::Set(key, value) => self.change(with(&bot.look, key, &value)),
+            Act::Checker(id) => {
+                let now = if bot.checker == id { String::new() } else { id };
+                self.save(json!({"checker": now}));
+            }
             Act::Shuffle => {
                 let keep = [("style", styled(&bot.look)), ("room", text(&bot.look, "room"))];
                 let said = keep.into_iter().map(|(k, v)| (k.to_string(), json!(v))).collect();

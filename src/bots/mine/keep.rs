@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, anyhow, bail, ensure};
 use serde_json::{Map, Value, json};
 
+use super::check;
 use super::look::{Look, Pick, clean, suited};
 use crate::bots::plugin::NAME;
 use crate::bots::store::load_config;
@@ -25,6 +26,7 @@ pub struct Bot {
     pub needs: Vec<String>,
     pub by: String,
     pub about: String,
+    pub checker: String,
     pub(super) since: String,
 }
 
@@ -71,6 +73,7 @@ fn load(home: &Path, id: &str) -> Option<Bot> {
         wants: text("wants"),
         by: text("by"),
         about: text("about"),
+        checker: text("checker"),
         needs: serde_json::from_value(said.get("needs").cloned().unwrap_or_default()).unwrap_or_default(),
         session: Some(text("session")).filter(plain).unwrap_or_default(),
         wake: Some(text("wake")).filter(|w| !w.is_empty()),
@@ -337,7 +340,9 @@ pub fn brief(home: &Path, session: &str) -> Option<String> {
         "You are {}, one of the person's own bots (id {}), and this chat is yours for good.\nYour job: {job}\n{when}\
          A message that says \"Do your job now\" comes from your schedule, not from the person. They read your answer \
          later, so say what you found or did in a few lines, and when nothing needs them, say that in one. When they \
-         have to decide something, end with one question, and under it two to four choices as a list, nothing after it.",
-        bot.name, bot.id
+         have to decide something, end with one question, and under it two to four choices as a list, nothing after it.{}",
+        bot.name,
+        bot.id,
+        bot.checker(home).map(|by| check::rule(&by)).unwrap_or_default()
     ))
 }
