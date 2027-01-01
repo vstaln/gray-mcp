@@ -231,7 +231,7 @@ impl Wall {
                     }
                     self.label(x, low, 16., &short(&bot.name, w - wide - 22., 16.), "text");
                     let heard = self.latest(bot).text;
-                    let said = [&heard, &bot.job].into_iter().find(|s| !s.is_empty());
+                    let said = [&heard, &bot.about, &bot.job].into_iter().find(|s| !s.is_empty());
                     let said = said.map_or("It has no job yet.", String::as_str);
                     for (k, line) in wrap(said, w, 13., 3).iter().enumerate() {
                         let tint = if needs == 3 { "text" } else { "mute" };

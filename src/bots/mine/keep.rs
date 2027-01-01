@@ -24,6 +24,7 @@ pub struct Bot {
     pub wants: String,
     pub needs: Vec<String>,
     pub by: String,
+    pub about: String,
     pub(super) since: String,
 }
 
@@ -69,6 +70,7 @@ fn load(home: &Path, id: &str) -> Option<Bot> {
         when: text("when"),
         wants: text("wants"),
         by: text("by"),
+        about: text("about"),
         needs: serde_json::from_value(said.get("needs").cloned().unwrap_or_default()).unwrap_or_default(),
         session: Some(text("session")).filter(plain).unwrap_or_default(),
         wake: Some(text("wake")).filter(|w| !w.is_empty()),

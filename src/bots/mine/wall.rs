@@ -591,7 +591,7 @@ impl Wall {
                 }
                 self.read(true);
             }
-            Field::Job => self.save(json!({"job": said})),
+            Field::Job => self.save(json!({"job": said, "about": ""})),
             Field::When if said != bot.when && self.shared.get().saving.is_none() => {
                 let shared = self.shared.clone();
                 shared.get().saving = Some((bot.id.clone(), said.clone()));

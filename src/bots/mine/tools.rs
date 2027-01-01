@@ -211,8 +211,9 @@ fn change(home: &Path, all: &[Bot], args: &Value) -> anyhow::Result<String> {
     }
     if let Some(job) = args["job"].as_str() {
         changed.insert("job".into(), json!(keep::tidy(job, 400)));
+        changed.insert("about".into(), json!(""));
     }
-    let mut what: Vec<String> = changed.keys().cloned().collect();
+    let mut what: Vec<String> = changed.keys().filter(|k| *k != "about").cloned().collect();
     if !changed.is_empty() {
         keep::save(home, &bot.id, Value::Object(changed))?;
     }

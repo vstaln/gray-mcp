@@ -29,7 +29,7 @@ impl Pack {
         if !when.is_empty() && !needs.iter().any(|n| n == "gateway") {
             needs.push("gateway".into());
         }
-        let said = json!({MARK: 1, "name": bot.name, "about": about, "job": bot.job, "look": bot.look,
+        let said = json!({MARK: 1, "name": bot.name, "about": if about.is_empty() { &bot.about } else { about }, "job": bot.job, "look": bot.look,
             "when": when, "needs": needs, "by": by});
         Self::open(&said).with_context(|| format!("{} can't be shared yet", bot.name))
     }
@@ -108,7 +108,11 @@ impl Pack {
 
     pub fn add(&self, home: &Path) -> anyhow::Result<Bot> {
         let bot = keep::make(home, &self.name, &self.job, &self.look)?;
-        keep::save(home, &bot.id, json!({"wants": self.when, "needs": self.needs, "by": self.by}))?;
+        keep::save(
+            home,
+            &bot.id,
+            json!({"about": self.about, "wants": self.when, "needs": self.needs, "by": self.by}),
+        )?;
         keep::find(home, &bot.id)
     }
 
