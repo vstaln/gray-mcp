@@ -286,17 +286,17 @@ impl Wall {
         if !slim {
             let does = if bot.job.is_empty() { "It has no job yet." } else { &bot.job };
             (job, facts) = (wrap(does, inner, 13., 3), self.about(bot));
-            if !self.note.is_empty() {
-                note = wrap(&self.note, inner, 12., 3);
+            let asleep = bot.outside.as_ref().map_or("", |o| o.asleep.as_str());
+            if let Some(said) = [self.note.as_str(), asleep].into_iter().find(|s| !s.is_empty()) {
+                note = wrap(said, inner, 12., 4);
             }
         }
         let lines = job.len() as f64 * 19. + facts.len() as f64 * 21. + note.len() as f64 * 17.;
-        let low = self.tall - 66. - if slim { 0. } else { lines + 15. };
+        let low = self.tall - 66. - if slim { 0. } else { lines + 19. };
         let those = self.ordered();
         self.rows(&those, 0., top, w - 1., low);
         self.cover(0., 0., w, top);
-        let (said, tint) = self.count(&those);
-        self.label(pad, 17., 13., &said, tint);
+        self.back(pad, 17.);
         let (x, over) = (w - 43., self.hit(w - 43., 9., 32., 30., Act::New));
         self.fill(x, 9., 32., 30., if over { "text:0.12" } else { "text:0.06" });
         self.fill(x + 10., 23.2, 12., 1.6, "text");
@@ -314,6 +314,7 @@ impl Wall {
             self.label(pad + 54., y, 13., &short(said, inner - 54., 13.), "mute");
             y += 21.;
         }
+        y += 4.;
         for line in &note {
             self.label(pad, y, 12., line, "warn");
             y += 17.;

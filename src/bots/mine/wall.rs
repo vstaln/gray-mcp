@@ -30,6 +30,7 @@ pub struct Shown {
 pub struct Outside {
     pub name: String,
     pub status: String,
+    pub asleep: String,
     pub heard: Heard,
 }
 
@@ -121,8 +122,10 @@ fn outsiders(home: &Path, found: &Value) -> Vec<Shown> {
             () => State::Calm,
         };
         let said = last["answer"].as_str().or(last["text"].as_str()).unwrap_or_default();
+        let yours = last["answer"].is_null() && last["from"] == "You" || last["asks_you"] == true;
         let said = match last["state"] == "needs_you" {
             true => format!("Asks {}: {said}", text(&last["to"])),
+            false if yours && !said.is_empty() => format!("You: {said}"),
             false => said.to_string(),
         };
         let at = last["answered_at"].as_i64().or(last["at"].as_i64()).unwrap_or_default() * 1000;
@@ -138,6 +141,7 @@ fn outsiders(home: &Path, found: &Value) -> Vec<Shown> {
             outside: Some(Outside {
                 name,
                 status: text(&bot["status"]),
+                asleep: text(&bot["asleep"]),
                 heard: Heard { text: news::plain(&said), at, state },
             }),
         });
@@ -856,7 +860,7 @@ impl Wall {
         self.hits.clear();
         self.chat = ask["chat"].as_str().map(str::to_string);
         let here = self.bots.iter().find(|b| self.chat.as_ref().is_some_and(|c| *c == b.session)).cloned();
-        if let Some(here) = here.as_ref().filter(|_| self.view != View::Change) {
+        if let Some(here) = here.as_ref().filter(|_| self.view == View::Wall) {
             self.on = Some(here.id.clone());
         }
         let busy = self.asking.as_ref().is_some_and(|a| Some(&a.bot) == self.on.as_ref());

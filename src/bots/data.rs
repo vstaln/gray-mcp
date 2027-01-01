@@ -10,6 +10,7 @@ use crate::bots::presets;
 use crate::bots::questions::{self, State};
 use crate::bots::service;
 use crate::bots::store::{BotRecord, RequestStatus, load_config, load_queue, visible_text};
+use crate::bots::wake;
 
 const RECENT: usize = 50;
 
@@ -50,6 +51,7 @@ fn one(home: &Path, bot: &BotRecord, online: Option<bool>, full: bool) -> anyhow
         "logo": presets::of(home, bot).and_then(|p| p.logo),
         "status": status,
         "seen_at": bot.last_seen_at,
+        "asleep": wake::asleep(home, bot),
         "needs_you": count("needs_you"),
         "working": count("working"),
         "last": chat.last(),

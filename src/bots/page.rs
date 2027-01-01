@@ -446,7 +446,7 @@ fn render_main(home: &Path) -> anyhow::Result<Value> {
         .collect();
     offers.sort_by_key(|(p, found)| (p.id == OTHER, !found.installed));
     let offers: Vec<Value> = offers.iter().map(|(p, found)| offer_row(&cfg, p, found)).collect();
-    sections.push(json!({"id": "add", "title": "Add a bot", "fold": any, "rows": offers}));
+    sections.push(json!({"id": "add", "title": "Add a bot", "rows": offers}));
 
     if any || running {
         let mut rows = vec![json!({
