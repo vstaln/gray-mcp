@@ -6,6 +6,7 @@ pub mod data;
 pub mod deliver;
 pub mod fixed;
 pub mod http;
+pub mod mine;
 pub mod own;
 pub mod page;
 pub mod presets;

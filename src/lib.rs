@@ -47,14 +47,14 @@ pub fn manifest() -> serde_json::Value {
         "version": env!("CARGO_PKG_VERSION"),
         "protocol": PROTOCOL,
         "tools": [],
-        "description": "connect MCP servers and their tools",
+        "description": "connect MCP servers and their tools, and keep bots of your own and of other apps",
         "commands": COMMANDS,
         "completion": COMPLETION
             .iter()
             .map(|(arg, description)| serde_json::json!({"arg": arg, "description": description}))
             .collect::<Vec<_>>(),
         "capabilities": ["host.ask"],
-        "hooks": [],
+        "hooks": ["agent/before_start"],
         "pages": [crate::bots::page::declared()],
     })
 }

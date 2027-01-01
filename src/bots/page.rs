@@ -12,14 +12,15 @@ use crate::bots::cli::{approve_oauth_request, deny_oauth_request, deny_request, 
 use crate::bots::connect::{self, Found};
 use crate::bots::deliver::webhook_client;
 use crate::bots::fixed;
+use crate::bots::mine;
 use crate::bots::own;
 use crate::bots::presets::{self, OTHER, Place, Preset, Wake};
 use crate::bots::service;
 use crate::bots::setup::effective_public_url;
 use crate::bots::store::{
-    BotRecord, BotRequest, BotsConfig, PAIRING_TTL_SECS, PendingAuth, RequestStatus, add_bot, bots_dir, load_config,
-    load_oauth, load_queue, load_subscriptions, new_pairing_code, now_secs, remove_bot, rotate_bot, update_config,
-    validate_bot_name, visible_text, write_private,
+    BotRecord, BotRequest, BotsConfig, OAuthState, PAIRING_TTL_SECS, PendingAuth, RequestStatus, add_bot, bots_dir,
+    load_config, load_oauth, load_queue, load_subscriptions, new_pairing_code, now_secs, remove_bot, rotate_bot,
+    update_config, validate_bot_name, visible_text, write_private,
 };
 use crate::bots::trial;
 
@@ -34,7 +35,7 @@ pub fn declared() -> Value {
     json!({
         "id": "bots",
         "title": "Bots",
-        "description": "Let other AI assistants message Gray, with your approval",
+        "description": "Your own bots and the bots of other apps, each with its own chat",
         "icon": "bot",
         "argv": ["bots", "page"],
     })
@@ -44,7 +45,14 @@ pub async fn run(home: &Path, args: &[String]) -> anyhow::Result<()> {
     let head = args.first().map(String::as_str).unwrap_or("");
     let rest = args.get(1..).unwrap_or_default();
     let page = match head {
-        "" => render_main(home),
+        "" => render_main(home).map(|mut page| {
+            mine::wall::glance(home, &mut page, &waiting_on(home));
+            page
+        }),
+        "connections" => render_main(home).map(|mut page| {
+            page["title"] = json!("Connect a bot");
+            page
+        }),
         "sign-in" => render_signin(home, rest.first().map(String::as_str).unwrap_or_default()),
         "show" => render_bot(home, rest.first().map(String::as_str).unwrap_or_default()),
         _ => {
@@ -89,11 +97,11 @@ async fn act(home: &Path, head: &str, args: &[String]) -> anyhow::Result<String>
         }
         "start" => {
             service::start(home).map_err(|e| anyhow!("bots could not be turned on: {e}"))?;
-            "Bots are on. Each message they send waits for your approval.".into()
+            "Connections are on. Each message from a bot of another app waits for your approval.".into()
         }
         "stop" => {
             service::stop(home).map_err(|e| anyhow!("bots could not be turned off: {e}"))?;
-            "Bots are off. None of them can reach Gray until you turn them on again.".into()
+            "Connections are off. Bots of other apps cannot reach Gray until you turn them on again.".into()
         }
         "remove" => format!("Removed {}. It can no longer reach Gray.", remove_bot(home, arg(0)?)?.display_name),
         "turn-off" => connect::turn_off(home, arg(0)?)?,
@@ -222,7 +230,7 @@ fn add(home: &Path, name: &str) -> anyhow::Result<String> {
         ));
     }
     let on = service::listening(cfg.port) || service::start(home).is_ok();
-    let first = if on { "" } else { "Turn bots on first. " };
+    let first = if on { "" } else { "Turn connections on first. " };
     if preset.copy.is_some() {
         return Ok(format!("Copied a private setup line for {title}. {first}{}", preset.paste));
     }
@@ -425,12 +433,12 @@ fn render_main(home: &Path) -> anyhow::Result<Value> {
     }
 
     let (about, tone) = match (running, any) {
-        (false, true) => ("Bots are off, so none of them can reach Gray.", "warn"),
+        (false, true) => ("Connections are off, so bots of other apps cannot reach Gray.", "warn"),
         (true, true) if service::always_on(home) => {
-            ("Bots are on, and stay on after a restart. Gray acts on a message only after you approve it.", "")
+            ("Connections are on, and stay on after a restart. Gray acts on a message only after you approve it.", "")
         }
         (true, true) => {
-            ("Bots are on until this computer restarts. Gray acts on a message only after you approve it.", "")
+            ("Connections are on until this computer restarts. Gray acts on a message only after you approve it.", "")
         }
         _ => (
             "Let other AI assistants send messages to Gray. Gray acts on a message only after you approve it. Add a bot to begin.",
@@ -601,7 +609,7 @@ fn render_bot(home: &Path, raw_name: &str) -> anyhow::Result<Value> {
     about.push_str(&test);
     warn |= bad;
     if !running {
-        about.push_str(" Bots are off, so it cannot reach Gray.");
+        about.push_str(" Connections are off, so it cannot reach Gray.");
     }
 
     let mut sections = note_section(home);
@@ -654,7 +662,7 @@ fn render_bot(home: &Path, raw_name: &str) -> anyhow::Result<Value> {
         actions.insert(at, json!({"label": "Test", "argv": ["bots", "page", "test", bot.name]}));
     }
     if !running {
-        actions.insert(0, json!({"label": "Turn bots on", "primary": true, "argv": ["bots", "page", "start"]}));
+        actions.insert(0, json!({"label": "Turn connections on", "primary": true, "argv": ["bots", "page", "start"]}));
     }
     Ok(json!({
         "version": 1,
@@ -700,7 +708,7 @@ fn connect_section(home: &Path, cfg: &BotsConfig, bot: &BotRecord, preset: &Pres
     }
     let mut steps = Vec::new();
     if !running {
-        steps.push("Press Turn bots on, above.".to_string());
+        steps.push("Press Turn connections on, above.".to_string());
     }
     if blocked {
         steps.push("Set a public address. Connection settings, on the Bots page, explains how to get one.".to_string());
@@ -818,6 +826,28 @@ fn reach_section(home: &Path, bot: &BotRecord, preset: &Preset) -> Value {
     json!({"id": "reach", "title": format!("How Gray reaches {title}"), "text": text, "actions": actions})
 }
 
+fn open_sign_ins(oauth: &OAuthState) -> impl Iterator<Item = &PendingAuth> {
+    let now = now_secs();
+    oauth.pending.values().filter(move |p| !p.used && !p.denied && p.approved_bot.is_none() && p.expires_at > now)
+}
+
+pub fn sign_ins(home: &Path) -> usize {
+    load_oauth(home).map_or(0, |oauth| open_sign_ins(&oauth).count())
+}
+
+fn waiting_on(home: &Path) -> Vec<String> {
+    let bots = load_config(home).map(|cfg| cfg.bots).unwrap_or_default();
+    let named = |id: &str| bots.get(id).map_or_else(|| id.to_string(), |b| b.display_name.clone());
+    let queue = load_queue(home).map(|q| q.requests).unwrap_or_default();
+    let mut names: Vec<String> =
+        queue.iter().filter(|r| r.status == RequestStatus::Pending).map(|r| named(&r.bot)).collect();
+    if let Ok(oauth) = load_oauth(home) {
+        names.extend(open_sign_ins(&oauth).map(|p| p.bot_hint.as_deref().map_or_else(|| redirect_host(p), named)));
+    }
+    names.dedup();
+    names
+}
+
 fn waiting_rows(home: &Path, cfg: &BotsConfig, queue: &[BotRequest], only: Option<&str>) -> anyhow::Result<Vec<Value>> {
     let now = now_secs();
     let mut rows = Vec::new();
@@ -842,13 +872,8 @@ fn waiting_rows(home: &Path, cfg: &BotsConfig, queue: &[BotRequest], only: Optio
         }));
     }
     let oauth = load_oauth(home)?;
-    let signins = oauth.pending.values().filter(|p| {
-        !p.used
-            && !p.denied
-            && p.approved_bot.is_none()
-            && p.expires_at > now
-            && only.is_none_or(|b| p.bot_hint.as_deref().is_none_or(|hint| hint == b))
-    });
+    let signins =
+        open_sign_ins(&oauth).filter(|p| only.is_none_or(|b| p.bot_hint.as_deref().is_none_or(|hint| hint == b)));
     for p in signins {
         let targets: Vec<&str> = match (p.bot_hint.as_deref(), only) {
             (Some(name), _) | (None, Some(name)) => vec![name],

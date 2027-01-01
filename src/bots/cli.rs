@@ -167,6 +167,8 @@ pub enum BotsCmd {
     },
     #[command(about = "Carry one question to a bot", hide = true)]
     Deliver { id: String },
+    #[command(about = "Draws the Bots page while it is open", hide = true)]
+    Live,
     #[command(about = "Used by the Bots page", hide = true)]
     Page {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -397,6 +399,9 @@ pub async fn run(cmd: BotsCmd) -> anyhow::Result<()> {
             let text = message.join(" ");
             let out = send_outbound_message(&home, &name, &text).await?;
             println!("{out}");
+        }
+        BotsCmd::Live => {
+            tokio::task::spawn_blocking(move || crate::bots::mine::wall::live(&home)).await??;
         }
         BotsCmd::Page { args } => {
             page::run(&home, &args).await?;
