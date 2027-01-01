@@ -25,6 +25,7 @@ use crate::bots::deliver::{
 use crate::bots::link;
 use crate::bots::own;
 use crate::bots::presets;
+use crate::bots::questions;
 use crate::bots::setup::detect_tailscale_host;
 use crate::bots::store::{
     BotRecord, BotRequest, BotsConfig, EventSubscription, OAuthClient, OAuthState, OAuthTokenRecord, PendingAuth,
@@ -1331,7 +1332,7 @@ fn handle_initialize(params: &Value, bot: &BotRecord) -> Result<Value, (i64, Str
 
 fn instructions(bot: &BotRecord) -> String {
     format!(
-        "Connected to Gray as '{}' in your own isolated conversation. Call gray_setup first and follow it until its state is done. Use bot_send_message to leave a message for Gray and bot_read_replies to read replies in this conversation only. When Gray asks you a question, answer it with bot_answer. Every message you send with bot_send_message waits for owner approval on the laptop. You cannot view other chats, run commands, or modify files directly.",
+        "Connected to Gray as '{}' in your own isolated conversation. Call gray_setup first and follow it until its state is done. Use bot_send_message to leave a message for Gray and bot_read_replies to read replies in this conversation only. When Gray asks you a question, answer it with bot_answer. If you cannot go on without the owner, ask them with bot_ask_owner. Every message you send with bot_send_message waits for owner approval on the laptop. You cannot view other chats, run commands, or modify files directly.",
         bot.display_name
     )
 }
@@ -1470,6 +1471,7 @@ fn extra_tools(home: &std::path::Path, bot: &BotRecord) -> Vec<Value> {
             "annotations": hints(false)
         }));
     }
+    tools.push(questions::defs());
     if wait::offered(home, bot) {
         tools.push(json!({
             "name": wait::TOOL,
@@ -1662,6 +1664,7 @@ async fn handle_tools_call(
                 let answer = a.answer.as_deref().unwrap_or("(no answer yet)");
                 lines.push(format!("[You asked {}, ask_id {}: {}]: {answer}", a.bot, a.id, a.text));
             }
+            lines.extend(questions::lines(&st.home, &bot.name));
             let summary = if lines.is_empty() { "(no messages yet)".into() } else { lines.join("\n") };
             Ok(json!({
                 "content": [{"type": "text", "text": summary}],
@@ -1717,6 +1720,10 @@ async fn handle_tools_call(
         "register_wake_check" if presets::of(&st.home, bot).is_some_and(|p| p.id == "muse") => {
             only(obj, &[])?;
             Ok(link::register_check(&st.home, &bot.name, origin).unwrap_or_else(|e| tool_error(&e.to_string())))
+        }
+        questions::TOOL => {
+            only(obj, &["question", "choices", "ask_id"])?;
+            Ok(questions::ask(&st.home, bot, obj).map_or_else(|e| tool_error(&e.to_string()), said))
         }
         wait::TOOL if wait::offered(&st.home, bot) => Ok(tool_error(
             "You cannot wait in this kind of chat, so this cannot wake you. Tell the owner to ask you in their main chat with you instead. If this is that chat, make a schedule for yourself that calls bot_read_replies, then call gray_setup with checks_itself set to true.",

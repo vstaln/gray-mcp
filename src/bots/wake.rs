@@ -8,6 +8,7 @@ use crate::bots::asks::{self, Ask, AskStatus};
 use crate::bots::deliver::push_reply_to_bot;
 use crate::bots::link;
 use crate::bots::presets::{self, Place};
+use crate::bots::questions;
 use crate::bots::store::{BotRecord, load_config, load_subscriptions, now_secs, update_config};
 use crate::bots::wait;
 
@@ -115,7 +116,10 @@ async fn look(home: &Path) -> anyhow::Result<()> {
         }
         let quiet = |a: &&Ask| {
             let told = a.told_at.filter(|at| now.saturating_sub(*at) >= QUIET);
-            a.test.is_none() && !a.nudged && told.is_some_and(|at| bot.last_seen_at.is_none_or(|seen| seen < at))
+            a.test.is_none()
+                && !a.nudged
+                && !questions::stops(home, &a.id)
+                && told.is_some_and(|at| bot.last_seen_at.is_none_or(|seen| seen < at))
         };
         let silent = open.iter().find(quiet);
         let late = bot.missed.as_ref().is_some_and(|m| m.due() && now.saturating_sub(m.since) < 7 * DAY);
@@ -152,7 +156,7 @@ async fn resume(home: &Path, bot: &BotRecord, open: &[Ask]) -> anyhow::Result<()
         } else if ask.held && a2a::online(bot).await == Some(true) {
             asks::hold(home, &ask.id, false)?;
             a2a::start(ask)?;
-        } else if !ask.held && old > a2a::patience(bot).as_secs() + 300 {
+        } else if !ask.held && !questions::stops(home, &ask.id) && old > a2a::patience(bot).as_secs() + 300 {
             asks::end(home, &ask.id, "Gray was stopped before it answered. Ask it again.")?;
         }
     }

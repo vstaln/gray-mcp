@@ -17,6 +17,7 @@ use crate::bots::link::{self, Stage};
 use crate::bots::mine;
 use crate::bots::own;
 use crate::bots::presets::{self, OTHER, Place, Preset, Wake};
+use crate::bots::questions;
 use crate::bots::service;
 use crate::bots::setup::effective_public_url;
 use crate::bots::store::{
@@ -233,6 +234,7 @@ async fn act(home: &Path, head: &str, args: &[String]) -> anyhow::Result<String>
                 format!("{one} and {two} can no longer talk to each other.")
             }
         }
+        "answer" => questions::answer(home, arg(0)?, &args[1..].join(" ")).await?,
         "send" => send(home, arg(0)?, &args[1..].join(" ")).await?,
         other => return Err(anyhow!("this page has no action called {other}")),
     })
@@ -382,7 +384,8 @@ fn render_main(home: &Path) -> anyhow::Result<Value> {
     let online = kinds.iter().any(|(_, p)| p.as_ref().is_some_and(|p| p.place == Place::Online));
 
     let waiting = waiting_rows(home, &cfg, &queue, None)?;
-    let badge = waiting.len();
+    let asking = cfg.bots.values().filter(|b| questions::open(home, &b.name).is_some()).count();
+    let badge = waiting.len() + asking;
     let mut sections = note_section(home);
     sections.push(json!({"id": "waiting", "title": "Waiting for you", "rows": waiting}));
 
@@ -492,8 +495,8 @@ fn render_main(home: &Path) -> anyhow::Result<Value> {
     if badge > 0 {
         page["badge"] = json!(badge);
         page["notice"] = json!(match badge {
-            1 => "A bot is waiting for your approval.".to_string(),
-            n => format!("{n} requests from bots are waiting for your approval."),
+            1 => "A bot is waiting for you.".to_string(),
+            n => format!("{n} things from bots are waiting for you."),
         });
     }
     Ok(page)
@@ -950,6 +953,8 @@ fn waiting_on(home: &Path) -> Vec<String> {
     if let Ok(oauth) = load_oauth(home) {
         names.extend(open_sign_ins(&oauth).map(|p| p.bot_hint.as_deref().map_or_else(|| redirect_host(p), named)));
     }
+    names.extend(bots.values().filter(|b| questions::open(home, &b.name).is_some()).map(|b| b.display_name.clone()));
+    names.sort();
     names.dedup();
     names
 }
@@ -957,6 +962,9 @@ fn waiting_on(home: &Path) -> Vec<String> {
 fn waiting_rows(home: &Path, cfg: &BotsConfig, queue: &[BotRequest], only: Option<&str>) -> anyhow::Result<Vec<Value>> {
     let now = now_secs();
     let mut rows = Vec::new();
+    for bot in cfg.bots.values().filter(|b| only.is_some_and(|o| o == b.name)) {
+        rows.extend(questions::open(home, &bot.name).map(|q| questions::row(home, &q, bot)));
+    }
     let messages = queue.iter().filter(|r| r.status == RequestStatus::Pending && only.is_none_or(|b| b == r.bot));
     for r in messages {
         let from = cfg.bots.get(&r.bot).map_or(r.bot.as_str(), |b| b.display_name.as_str());
@@ -1076,6 +1084,9 @@ fn state(
     let own = || queue.iter().filter(|r| r.bot == bot.name);
     if own().any(|r| r.status == RequestStatus::Pending) {
         return ("Waiting for your approval".into(), true);
+    }
+    if let Some(question) = questions::open(home, &bot.name) {
+        return (format!("Asks you: {}", short(&question.text, 120)), true);
     }
     if !bot.met() && bot.off {
         return ("Turned off.".into(), false);

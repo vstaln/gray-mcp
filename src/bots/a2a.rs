@@ -10,6 +10,7 @@ use crate::bots::asks::{self, Ask, AskStatus, MAX_ANSWER_BYTES};
 use crate::bots::deliver::{read_capped, webhook_client};
 use crate::bots::link;
 use crate::bots::presets;
+use crate::bots::questions::{self, Next};
 use crate::bots::service;
 use crate::bots::store::{BotRecord, load_config};
 
@@ -63,7 +64,27 @@ pub async fn deliver(home: &Path, id: &str) -> anyhow::Result<()> {
     let mut cfg = load_config(home)?;
     let port = cfg.port;
     let bot = cfg.bots.remove(&ask.bot).ok_or_else(|| anyhow!("no bot named '{}'", ask.bot))?;
-    let mut out = reach(home, &bot, &ask.id, &letter(home, &bot, ask), ask.context.as_deref()).await;
+    let mut context = ask.context.clone();
+    let mut text = match questions::next(home, id)? {
+        Next::Go(said) => said,
+        _ => letter(home, &bot, ask),
+    };
+    let mut round = ask.rounds;
+    let mut out = loop {
+        let letter_id = if round == 0 { ask.id.clone() } else { format!("{id}-q{round}") };
+        let out = reach(home, &bot, &letter_id, &text, context.as_deref()).await;
+        let Ok(reply) = &out else { break out };
+        if reply.context.is_some() {
+            context = reply.context.clone();
+        }
+        round += 1;
+        asks::pause(home, id, context.clone(), round)?;
+        match questions::next(home, id)? {
+            Next::Finish => break out,
+            Next::Park => return Ok(()),
+            Next::Go(said) => text = said,
+        }
+    };
     let closed = out.as_ref().is_ok_and(|r| r.error.as_deref() == Some(REJECTED));
     if closed && ask.context.is_some() && ask.by.as_deref() == Some(YOU) {
         out = reach(home, &bot, &format!("{id}-2"), &recap(&all, ask), None).await;

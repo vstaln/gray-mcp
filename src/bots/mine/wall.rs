@@ -228,6 +228,7 @@ pub enum Act {
     Stop,
     Say,
     Answer(&'static str, String),
+    Tap(String, String),
     Remove,
 }
 
@@ -444,6 +445,10 @@ impl Wall {
                 self.answered.insert(id.clone());
                 self.tell(&[what, &id]);
             }
+            Act::Tap(id, said) => {
+                self.answered.insert(id.clone());
+                self.tell(&["answer", &id, "--", &said]);
+            }
             _ => self.act_on(act),
         }
     }
@@ -553,8 +558,21 @@ impl Wall {
         let text = if typed.is_empty() { draft } else { typed };
         (self.edit, self.scroll) = (Some(Field::Say), 0.);
         if !text.trim().is_empty() {
-            self.tell(&["send", &out.name, "--", text.trim()]);
+            match self.question(&out.name) {
+                Some(id) => {
+                    self.answered.insert(id.clone());
+                    self.tell(&["answer", &id, "--", text.trim()]);
+                }
+                None => self.tell(&["send", &out.name, "--", text.trim()]),
+            }
         }
+    }
+
+    pub fn question(&self, name: &str) -> Option<String> {
+        let found = self.shared.get();
+        let open = |m: &&Value| m["asks_you"] == true && m["state"] == "needs_you";
+        let id = found.talks.get(name)?.iter().rev().find(open)?["id"].as_str()?.to_string();
+        (!self.answered.contains(&id)).then_some(id)
     }
 
     fn tell(&mut self, said: &[&str]) {
