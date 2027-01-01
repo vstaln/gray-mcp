@@ -604,7 +604,7 @@ fn render_bot(home: &Path, raw_name: &str) -> anyhow::Result<Value> {
     let asked: Vec<Value> = asked.iter().take(RECENT).map(|a| ask_row(a, now)).collect();
     sections.push(json!({
         "id": "asks",
-        "title": if bot.a2a_url.is_some() { "Conversation" } else { "Questions from Gray" },
+        "title": "Conversation",
         "empty": format!("Nobody has asked {title} anything yet."),
         "rows": asked,
     }));

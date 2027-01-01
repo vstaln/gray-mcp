@@ -18,10 +18,9 @@ use crate::bots::presets;
 use crate::bots::service;
 use crate::bots::setup::{effective_public_url, format_add_instructions, format_setup_instructions, tunnel_commands};
 use crate::bots::store::{
-    ASKS_PER_DAY, BotRequest, BotsConfig, PAIRING_TTL_SECS, PendingAuth, RequestStatus, add_bot,
-    append_session_message, ensure_bot_session, load_config, load_oauth, load_queue, load_subscriptions,
-    new_pairing_code, now_secs, remove_bot, rotate_bot, update_config, update_oauth, update_queue, validate_bot_name,
-    visible_text,
+    ASKS_PER_DAY, BotRequest, BotsConfig, PAIRING_TTL_SECS, PendingAuth, RequestStatus, add_bot, load_config,
+    load_oauth, load_queue, load_subscriptions, new_pairing_code, now_secs, remove_bot, rotate_bot, update_config,
+    update_oauth, update_queue, validate_bot_name, visible_text,
 };
 
 use crate::bots::trial;
@@ -621,9 +620,9 @@ pub async fn send_outbound_message(home: &Path, raw_name: &str, message: &str) -
     if bot.a2a_url.is_some() {
         return talk(home, &name, trimmed).await;
     }
-    ensure_bot_session(home, &bot.session_id, &bot.display_name)?;
-    append_session_message(home, &bot.session_id, "assistant", trimmed)?;
-    let notes = push_reply_to_bot(home, &bot, trimmed).await;
+    let ask = asks::create(home, &name, trimmed, Some(YOU), None)?;
+    let told = format!("{trimmed}\n\nAnswer with the bot_answer tool on the Gray server. The ask_id is {}.", ask.id);
+    let notes = push_reply_to_bot(home, &bot, &told).await;
     if notes.is_empty() {
         Ok(format!(
             "Saved message to '{}' ({}). No active push subscription or webhook is configured; the bot will pick it up next time it calls bot_read_replies.",
