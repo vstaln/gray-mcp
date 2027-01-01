@@ -9,10 +9,13 @@ use crate::bots::asks::{self, Ask, AskStatus};
 use crate::bots::cli::serving;
 use crate::bots::link;
 use crate::bots::presets;
+use crate::bots::questions;
 use crate::bots::store::{
     ASKS_PER_DAY, BotRecord, BotsConfig, load_config, load_subscriptions, now_secs, random_hex, validate_bot_name,
     visible_text,
 };
+use crate::bots::wait;
+use crate::bots::wake;
 
 const DEFAULT_WAIT: u64 = 120;
 const MAX_WAIT: u64 = 600;
@@ -85,6 +88,10 @@ async fn list(home: &Path) -> anyhow::Result<String> {
         let online = a2a::online(bot).await;
         let woken = if let Some(online) = online {
             if online { "online, Gray talks to it directly" } else { "offline right now, so it cannot answer" }
+        } else if bot.api_key.is_some() {
+            "Gray talks to it directly with the user's key; each new question uses the user's plan there"
+        } else if wait::waiting(bot) {
+            "it is waiting for Gray, so it hears within about a minute"
         } else if subs.items.values().any(|s| s.bot == bot.name && s.expires_at > now) {
             "Gray tells it about new messages"
         } else if bot.webhook_url.is_some() {
@@ -95,9 +102,10 @@ async fn list(home: &Path) -> anyhow::Result<String> {
             "it is not woken and checks for messages itself"
         };
         let seen = bot.last_seen_at.map_or_else(|| "never".into(), |t| ago(t, now));
+        let asleep = wake::asleep(home, bot).map(|why| format!("; for the user: {why}")).unwrap_or_default();
         let open = all.iter().filter(|a| a.bot == bot.name && a.status == AskStatus::Waiting).count();
         out.push_str(&format!(
-            "{}: {}; connected: {}; answered a test: {}; last seen: {seen}; {woken}; open asks: {open}\n",
+            "{}: {}; connected: {}; answered a test: {}; last seen: {seen}; {woken}; open asks: {open}{asleep}\n",
             bot.name,
             presets::label(home, bot),
             if bot.met() { "yes" } else { "no" },
@@ -131,7 +139,7 @@ async fn ask(home: &Path, args: &Value, session: Option<&str>) -> anyhow::Result
     let context = if follow_up { asks::conversation(home, &name, session) } else { None };
     let ask = asks::create(home, &name, message, session, context)?;
     let deadline = Instant::now() + Duration::from_secs(wait);
-    let direct = bot.a2a_url.is_some();
+    let direct = bot.direct();
     let notes = link::deliver(home, bot, &ask).await;
     loop {
         let Some(current) = asks::load(home).into_iter().find(|a| a.id == ask.id) else {
@@ -141,6 +149,18 @@ async fn ask(home: &Path, args: &Value, session: Option<&str>) -> anyhow::Result
             AskStatus::Answered => return wrap(&current),
             AskStatus::Failed => return Err(anyhow!("{}", failed(&current)?)),
             AskStatus::Cancelled => return Ok(format!("The question {} was cancelled.", ask.id)),
+            AskStatus::Waiting if current.held => {
+                return Ok(format!(
+                    "{} is offline. Gray asks it as soon as it is back. The ask id is {}; read the answer later with bots_read.",
+                    bot.display_name, ask.id
+                ));
+            }
+            AskStatus::Waiting if questions::stops(home, &ask.id) => {
+                return Ok(format!(
+                    "{} asked the user a question and goes on when they answer it on its page under Bots. The ask id is {}; read the answer later with bots_read.",
+                    bot.display_name, ask.id
+                ));
+            }
             AskStatus::Waiting if Instant::now() >= deadline => break,
             AskStatus::Waiting => tokio::time::sleep(Duration::from_millis(500)).await,
         }
@@ -168,7 +188,8 @@ fn allowed(home: &Path, cfg: &BotsConfig, bot: &BotRecord, session: &str) -> any
     let now = now_secs();
     let mine: Vec<Ask> = asks::load(home).into_iter().filter(|a| a.by.as_deref() == Some(session)).collect();
     let open = mine.iter().find(|a| a.bot == bot.name && a.status == AskStatus::Waiting);
-    if let Some(open) = open.filter(|a| bot.a2a_url.is_some() && now.saturating_sub(a.created_at) < 1800) {
+    if let Some(open) = open.filter(|a| bot.direct() && now.saturating_sub(a.created_at) < a2a::patience(bot).as_secs())
+    {
         return Err(anyhow!(
             "{title} is still working on {}. Read its answer with bots_read before you ask again.",
             open.id

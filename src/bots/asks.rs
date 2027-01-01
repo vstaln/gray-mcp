@@ -43,6 +43,12 @@ pub struct Ask {
     pub test: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub told_at: Option<u64>,
+    #[serde(default)]
+    pub nudged: bool,
+    #[serde(default)]
+    pub held: bool,
+    #[serde(default)]
+    pub rounds: u32,
 }
 
 impl Ask {
@@ -109,6 +115,9 @@ fn add(home: &Path, bot: &str, text: &str, fill: impl FnOnce(&mut Ask)) -> anyho
         error: None,
         test: None,
         told_at: None,
+        nudged: false,
+        held: false,
+        rounds: 0,
     };
     fill(&mut ask);
     update(home, |asks| {
@@ -186,6 +195,35 @@ pub fn told(home: &Path, which: impl Fn(&Ask) -> bool) -> anyhow::Result<()> {
         }
         Ok(())
     })
+}
+
+pub fn nudged(home: &Path, which: impl Fn(&Ask) -> bool) -> anyhow::Result<()> {
+    update(home, |asks| {
+        asks.iter_mut().filter(|a| which(a)).for_each(|a| a.nudged = true);
+        Ok(())
+    })
+}
+
+pub fn hold(home: &Path, id: &str, held: bool) -> anyhow::Result<()> {
+    update(home, |asks| {
+        if let Some(ask) = asks.iter_mut().find(|a| a.id == id && a.status == AskStatus::Waiting) {
+            (ask.held, ask.updated_at) = (held, now_secs());
+        }
+        Ok(())
+    })
+}
+
+pub fn pause(home: &Path, id: &str, context: Option<String>, rounds: u32) -> anyhow::Result<()> {
+    update(home, |asks| {
+        if let Some(ask) = asks.iter_mut().find(|a| a.id == id && a.status == AskStatus::Waiting) {
+            (ask.context, ask.rounds, ask.updated_at) = (context, rounds, now_secs());
+        }
+        Ok(())
+    })
+}
+
+pub fn end(home: &Path, id: &str, why: &str) -> anyhow::Result<()> {
+    finish(home, id, Reply { error: Some(why.into()), ..Reply::default() })
 }
 
 pub fn forget(home: &Path, bot: &str) -> anyhow::Result<()> {

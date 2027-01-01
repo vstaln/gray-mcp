@@ -286,7 +286,7 @@ bot and starts the server. Then it depends on the bot:
 - Grok Bot: Gray opens it with a setup message typed, and you press Send.
 - Meta Muse and any other bot on this computer: Gray copies the message, and you
   send it in a chat with the bot.
-- Claude: Gray opens its connector form filled in. For ChatGPT and Manus, Gray
+- Claude and Poke: Gray opens their connector form filled in. For ChatGPT and Manus, Gray
   copies its address and opens the site.
 
 The message asks the bot to add Gray and sign in. Press Allow on the Bots page if
@@ -306,9 +306,11 @@ A preset may add `program`, `before`, `connect` (lists of arguments, never a she
 `input` (what each `connect` command reads), `connect_wake`, `wake_input`, `turn_off`,
 `turn_off_input`, `a2a` (its usual address), `calls_in`, `message` (the setup message),
 `open`, `open_ready` (an address that fills in `{message}` or `{url}`), `hosts` (other
-sites the bot signs in from), `wake_tell` (what `gray_setup` tells it about being woken), `paste` (where the address goes) and `copy` (a line to
+sites the bot signs in from), `wake_url` (its wake address, when it is the same for everyone), `wake_tell` (what `gray_setup` tells it about being woken), `paste` (where the address goes) and `copy` (a line to
 copy in place of the steps), using `{url}`, `{token}`, `{name}`, `{secret}` and
-`{wake_url}`.
+`{wake_url}`. `service` says how Gray asks an online agent with a key: `speaks` (`devin`,
+`manus`, `jules` or `cursor`), `url`, `keys` (the page where keys are made), `steps`, and
+`account` when it also needs an organization ID.
 
 **Setting up.** A connected bot calls `gray_setup`, which tells it what to do
 next until Gray can wake it. Gray then sends a test question, and the Bots page
@@ -316,8 +318,27 @@ says Connected only after the bot has answered it. A bot can register its own
 public https webhook with `register_wake_webhook`. Muse uses
 `register_wake_check`, which gives it a hook script that asks
 `GET /mcp/check` once a minute whether anything is new. A bot that nothing can
-wake sets `checks_itself` and reads its messages on its own schedule. Gray
+wake sets `checks_itself` and reads its messages on its own schedule. Nothing
+outside can start Claude Duet, so it waits instead: it calls `bot_wait` in your
+main chat with it, which Claude keeps open as an MCP task (protocol 2026-07-28)
+and polls, and the task finishes as soon as Gray has something for it. If Duet
+says it cannot wait, a Claude scheduled task with an API trigger can answer in
+its place: its page shows how, and Gray wakes it with the address and key that
+the task gives you. Gray
 sends no email, so bots that can only be woken by email check by themselves.
+
+**When a wake-up fails.** Gray tries again after 1, 5, 15 and 30 minutes, then
+every hour for a week. A bot that was woken and then stayed silent for 10 minutes
+is woken once more. A question from your bots to a bot on this computer that is
+offline is kept for a day and sent as soon as it is back. A bot that Gray can't
+wake says so on its page, with the one step that fixes it.
+
+**When a bot needs you.** A bot of another app that can't go on without you calls
+`bot_ask_owner` with one short question and two to four answers to tap. It shows
+in its chat under Bots, where you can also write your own words. The job stops
+there, and your answer wakes the bot, which goes on with the same job. An answer
+settles only that question: messages to Gray still wait for your approval. Your
+own bots end their message with the question, and Gray shows the same buttons.
 
 **Linking bots.** Link on a bot's page lets two bots ask each other questions
 with `bot_ask_bot`, without your approval and at most 30 an hour for each bot.
@@ -341,6 +362,16 @@ https or http on this computer, with `--token` for a Bearer header and
 stop and the body.
 
 ![What a bot of another app asked and got](assets/outside-bot.png)
+
+**Online agents with your key.** Devin, Manus, Jules and Grok Build cloud agents
+have no address for Gray to talk to, but each has an official API. `gray bots add
+devin`, then `gray bots key devin`, or Add its key on the Bots page, saves a key that
+you made there. Gray checks it, asks the agent with it and gets its answers back. No
+public address is needed, and the key goes only to that service. Each new question
+starts a session on your own plan, so a test does too; a Devin session stops at 5
+units. Gray waits up to 3 hours for an answer. Devin, Manus and Grok Build can also
+write to Gray once they are connected like other online bots. Jules cannot. `gray
+bots key NAME --clear` forgets the key.
 
 **Talking directly.** Hermes, OpenClaw and any other bot that speaks
 [A2A](https://a2a-protocol.org) 1.0 get Gray's questions at once and their

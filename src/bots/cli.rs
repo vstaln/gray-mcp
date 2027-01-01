@@ -7,6 +7,7 @@ use clap::Subcommand;
 use url::Url;
 
 use crate::bots::a2a::{self, YOU};
+use crate::bots::api;
 use crate::bots::asks::{self, AskStatus};
 use crate::bots::connect;
 use crate::bots::data;
@@ -17,6 +18,7 @@ use crate::bots::mine::{keep, pack::Pack};
 use crate::bots::own;
 use crate::bots::page;
 use crate::bots::presets;
+use crate::bots::questions;
 use crate::bots::service;
 use crate::bots::setup::{effective_public_url, format_add_instructions, format_setup_instructions, tunnel_commands};
 use crate::bots::store::{
@@ -120,6 +122,13 @@ pub enum BotsCmd {
         #[arg(long, help = "Forget the address and the key")]
         clear: bool,
     },
+    #[command(about = "Save your key for an online service, such as Devin, read from standard input")]
+    Key {
+        #[arg(help = "The bot's name")]
+        name: String,
+        #[arg(long, help = "Forget the key")]
+        clear: bool,
+    },
     #[command(about = "Show or set how many times a day one chat may ask outside bots")]
     Limit {
         #[arg(value_parser = clap::value_parser!(u8).range(0..=100), help = "A number up to 100; 0 stops them")]
@@ -159,6 +168,13 @@ pub enum BotsCmd {
     Approve {
         #[arg(help = "The id shown by approvals")]
         request_id: String,
+    },
+    #[command(about = "Answer a question that a bot asked you")]
+    Answer {
+        #[arg(help = "The question's id")]
+        id: String,
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        text: Vec<String>,
     },
     #[command(about = "Turn down one message from a bot")]
     Deny {
@@ -358,6 +374,20 @@ pub async fn run(cmd: BotsCmd) -> anyhow::Result<()> {
                 }
             );
         }
+        BotsCmd::Key { name, clear } => {
+            let name = validate_bot_name(&name)?;
+            if clear {
+                api::forget(&home, &name)?;
+                println!("Gray no longer has a key for '{name}'.");
+                return Ok(());
+            }
+            if let Some(service) = presets::of(&home, &link::record(&home, &name)?).and_then(|p| p.service) {
+                eprintln!("{}\n{}\n\nPaste one line and press Enter:", service.steps, service.keys);
+            }
+            let mut given = String::new();
+            std::io::stdin().read_line(&mut given)?;
+            println!("{}", api::save(&home, &name, &given).await?);
+        }
         BotsCmd::Limit { times } => {
             let limit = update_config(&home, |cfg| {
                 cfg.asks_per_day = times.map(usize::from).or(cfg.asks_per_day);
@@ -400,6 +430,7 @@ pub async fn run(cmd: BotsCmd) -> anyhow::Result<()> {
             let out = approve_request(&home, &request_id).await?;
             println!("{out}");
         }
+        BotsCmd::Answer { id, text } => println!("{}", questions::answer(&home, &id, &text.join(" ")).await?),
         BotsCmd::Deny { request_id } => {
             let out = deny_request(&home, &request_id)?;
             println!("{out}");
@@ -459,6 +490,8 @@ pub async fn format_list(home: &Path) -> anyhow::Result<String> {
         let pending = queue.requests.iter().filter(|r| r.bot == bot.name && r.status == RequestStatus::Pending).count();
         let wake = if let Some(online) = a2a::online(bot).await {
             if online { "is online" } else { "is offline right now" }
+        } else if bot.api_key.is_some() {
+            "is asked with your key"
         } else if subs.items.values().any(|s| s.bot == bot.name && s.expires_at > now) {
             "is told about new messages"
         } else if bot.webhook_url.is_some() {
@@ -666,7 +699,7 @@ pub async fn send_outbound_message(home: &Path, raw_name: &str, message: &str) -
     ensure!(!trimmed.is_empty(), "message must not be empty");
     let cfg = load_config(home)?;
     let bot = cfg.bots.get(&name).cloned().ok_or_else(|| anyhow!("no bot named '{name}'"))?;
-    if bot.a2a_url.is_some() {
+    if bot.direct() {
         return talk(home, &name, trimmed).await;
     }
     let ask = asks::create(home, &name, trimmed, Some(YOU), None)?;

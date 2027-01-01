@@ -1,4 +1,5 @@
 pub mod a2a;
+pub mod api;
 pub mod asks;
 pub mod cli;
 pub mod connect;
@@ -13,8 +14,11 @@ pub mod own;
 pub mod page;
 pub mod plugin;
 pub mod presets;
+pub mod questions;
 pub mod service;
 pub mod setup;
 pub mod store;
 pub mod tools;
 pub mod tunnel;
+pub mod wait;
+pub mod wake;

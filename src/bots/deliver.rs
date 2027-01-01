@@ -14,8 +14,11 @@ use crate::bots::store::{
     APPROVED_PREFIX, BotRecord, bot_workdir, ct_eq_str, decode_whsec, ensure_bot_session, hmac_sha256_b64,
     hmac_sha256_hex, load_subscriptions, now_secs, random_hex, random_token, update_config,
 };
+use crate::bots::wait;
+use crate::bots::wake;
 
 const TURN_TIMEOUT: Duration = Duration::from_secs(600);
+const CLAUDE_TASKS: &str = "experimental-cc-routine-2026-04-01";
 const WEBHOOK_TIMEOUT: Duration = Duration::from_secs(15);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 pub const MAX_FETCH_BYTES: usize = 16 * 1024;
@@ -219,6 +222,7 @@ pub async fn verify_event_callback(callback_url: &str, sub_id: &str, secret: &st
 
 pub async fn push_reply_to_bot(home: &Path, bot: &BotRecord, reply_text: &str) -> Vec<String> {
     let mut notes = Vec::new();
+    let mut failed = None;
     let now = now_secs();
 
     if let Ok(subs) = load_subscriptions(home) {
@@ -231,29 +235,41 @@ pub async fn push_reply_to_bot(home: &Path, bot: &BotRecord, reply_text: &str) -
         for sub in active {
             match deliver_mcp_event(&sub.callback_url, &sub.id, &sub.secret, bot, reply_text).await {
                 Ok(()) => notes.push(format!("delivered MCP event to subscription {}", sub.id)),
-                Err(e) => notes.push(format!("MCP event delivery failed for {}: {e}", sub.id)),
+                Err(e) => {
+                    notes.push(format!("MCP event delivery failed for {}: {e}", sub.id));
+                    failed = Some(e.to_string());
+                }
             }
         }
     }
 
-    if let Some(url) = bot.webhook_url.as_deref().filter(|u| !u.is_empty()) {
+    if let Some(url) = bot.webhook_url.as_deref().filter(|u| !u.is_empty() && !wait::waiting(bot)) {
         match deliver_webhook(url, bot, reply_text).await {
             Ok(()) => notes.push("delivered outbound webhook".into()),
-            Err(e) => notes.push(format!("outbound webhook failed: {e}")),
+            Err(e) => {
+                notes.push(format!("outbound webhook failed: {e}"));
+                failed = Some(e.to_string());
+            }
         }
     }
 
-    if bot.check_hash.is_some() {
+    let reached = notes.iter().any(|n| n.starts_with("delivered"));
+    if reached && bot.missed.is_some() || !reached && failed.is_some() {
+        wake::missed(home, &bot.name, failed.filter(|_| !reached));
+    }
+
+    if bot.check_hash.is_some() || bot.wait.is_some() {
         let saved = update_config(home, |cfg| {
             if let Some(bot) = cfg.bots.get_mut(&bot.name) {
                 bot.news = true;
             }
             Ok(())
         });
-        notes.push(match saved {
-            Ok(()) => "waiting for its next check".into(),
-            Err(e) => format!("saving it for its next check failed: {e}"),
-        });
+        match saved {
+            Ok(()) if bot.check_hash.is_some() || wait::waiting(bot) => notes.push("waiting for its next check".into()),
+            Ok(()) => {}
+            Err(e) => notes.push(format!("saving it for its next check failed: {e}")),
+        }
     }
 
     notes
@@ -316,6 +332,7 @@ pub async fn webhook_client(raw: &str) -> anyhow::Result<(Url, reqwest::Client)>
 
 async fn deliver_webhook(webhook_url: &str, bot: &BotRecord, reply_text: &str) -> anyhow::Result<()> {
     let (url, client) = webhook_client(webhook_url).await?;
+    let claude = url.path().starts_with("/v1/claude_code/routines/");
     let body = serde_json::to_string(&json!({
         "source": "gray",
         "bot": bot.name,
@@ -323,8 +340,12 @@ async fn deliver_webhook(webhook_url: &str, bot: &BotRecord, reply_text: &str) -
         "message": reply_text,
         "timestamp": Utc::now().to_rfc3339(),
     }))?;
+    let body = if claude { json!({"text": reply_text}).to_string() } else { body };
     let key = random_token("wake_", 16)?;
     let mut req = client.post(url).header("Content-Type", "application/json").header("Idempotency-Key", key);
+    if claude {
+        req = req.header("anthropic-version", "2023-06-01").header("anthropic-beta", CLAUDE_TASKS);
+    }
     if let Some(tok) = bot.webhook_token.as_deref().filter(|t| !t.is_empty()) {
         req = req.header("Authorization", format!("Bearer {tok}"));
     }
@@ -336,7 +357,7 @@ async fn deliver_webhook(webhook_url: &str, bot: &BotRecord, reply_text: &str) -
             .header("X-Webhook-Timestamp", sent_at);
     }
     let req = req.body(body);
-    let retry = req.try_clone();
+    let retry = req.try_clone().filter(|_| !claude);
     let mut sent = req.send().await;
     if sent.as_ref().map_or(true, |r| r.status().is_server_error())
         && let Some(retry) = retry
@@ -344,7 +365,10 @@ async fn deliver_webhook(webhook_url: &str, bot: &BotRecord, reply_text: &str) -
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         sent = retry.send().await;
     }
-    let resp = sent.map_err(|e| e.without_url())?;
+    let resp = match sent {
+        Err(e) if e.is_timeout() && !e.is_connect() => return Ok(()),
+        sent => sent.map_err(|e| e.without_url())?,
+    };
     ensure!(resp.status().is_success(), "webhook returned HTTP {}", resp.status());
     Ok(())
 }

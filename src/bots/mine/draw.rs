@@ -423,7 +423,11 @@ impl Wall {
             self.label(left + 16., foot + 16. + k as f64 * 21., size, line, "text");
         }
         if typed.is_empty() {
-            let hint = short(&format!("Message {}", bot.name), wide - 32., size);
+            let hint = match self.question(&out.name) {
+                Some(_) => format!("Answer {}", bot.name),
+                None => format!("Message {}", bot.name),
+            };
+            let hint = short(&hint, wide - 32., size);
             self.label(left + 16., foot + 16., size, &hint, "mute");
             if field {
                 self.fill(left + 15., foot + 15., 2., 18., "accent");
@@ -494,7 +498,23 @@ impl Wall {
             local(at * 1000).format("%H:%M").to_string()
         };
         let asks = state == "needs_you" && !self.answered.contains(&id);
-        if asks {
+        if asks && said["asks_you"] == true {
+            let choices: Vec<&str> =
+                said["choices"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+            for (k, choice) in choices.iter().enumerate().rev() {
+                y -= 34.;
+                let wide = (choice.chars().count() as f64 * 7.6 + 28.).clamp(84., w);
+                if -34. < y && y < foot {
+                    let (shown, act) = (short(choice, wide - 20., 13.), Act::Tap(id.clone(), choice.to_string()));
+                    match k {
+                        0 => self.strong(x, y, wide, &shown, act),
+                        _ => self.button(x, y, wide, &shown, act, "text"),
+                    }
+                }
+                y -= 6.;
+            }
+            y -= 6.;
+        } else if asks {
             y -= 34.;
             if -34. < y && y < foot {
                 self.strong(x, y, 96., "Approve", Act::Answer("approve", id.clone()));
@@ -506,6 +526,7 @@ impl Wall {
                 "working" | "needs_you" => {
                     Some((format!("{} is working on it", if mine { &bot.name } else { other }), "mute"))
                 }
+                "stopped" => Some((format!("{} waits for your answer", bot.name), "mute")),
                 "waiting" => Some((format!("{} reads it the next time it looks at Gray", bot.name), "mute")),
                 "denied" => Some(("You said no to this.".into(), "mute")),
                 "failed" if !text("error").is_empty() => Some((text("error").into(), "warn")),
@@ -521,11 +542,15 @@ impl Wall {
             let clock = if mine { clock("answered_at") } else { String::new() };
             y = self.words(text("answer"), !mine, &clock, [x, y, w, foot], size);
             if !mine {
-                y = self.aside(&format!("{other} answered"), "mute", true, [x, y, w, foot]);
+                let who = if said["asks_you"] == true { "You" } else { other };
+                y = self.aside(&format!("{who} answered"), "mute", true, [x, y, w, foot]);
             }
             y -= 14.;
         }
         y = self.words(text("text"), mine, &if mine { String::new() } else { clock("at") }, [x, y, w, foot], size);
+        if said["says"] == true {
+            return y;
+        }
         if !mine {
             let tint = if asks { "accent" } else { "mute" };
             y = self.aside(&format!("{} asks {other}", bot.name), tint, false, [x, y, w, foot]);

@@ -12,7 +12,9 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
-use crate::bots::{asks, presets};
+use crate::bots::wait::Wait;
+use crate::bots::wake::Missed;
+use crate::bots::{asks, presets, questions};
 
 pub const ASKS_PER_DAY: usize = 20;
 pub const DEFAULT_PORT: u16 = 7865;
@@ -60,6 +62,10 @@ pub struct BotRecord {
     pub a2a_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub a2a_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_account: Option<String>,
     pub created_at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_seen_at: Option<u64>,
@@ -81,6 +87,12 @@ pub struct BotRecord {
     pub news: bool,
     #[serde(default)]
     pub checks_itself: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait: Option<Wait>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missed: Option<Missed>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reached: Option<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub friends: Vec<String>,
 }
@@ -93,6 +105,9 @@ impl BotRecord {
         self.checked_at = None;
         self.news = false;
         self.checks_itself = false;
+        self.wait = None;
+        self.missed = None;
+        self.reached = None;
     }
 }
 
@@ -558,6 +573,8 @@ pub fn add_bot(home: &Path, raw_name: &str, kind_override: Option<&str>) -> anyh
             webhook_secret: None,
             a2a_url: None,
             a2a_token: None,
+            api_key: None,
+            api_account: None,
             created_at: now_secs(),
             last_seen_at: None,
             address: None,
@@ -569,6 +586,9 @@ pub fn add_bot(home: &Path, raw_name: &str, kind_override: Option<&str>) -> anyh
             checked_at: None,
             news: false,
             checks_itself: false,
+            wait: None,
+            missed: None,
+            reached: None,
             friends: Vec::new(),
         };
         ensure_bot_session(home, &session_id, &display_name)?;
@@ -579,9 +599,15 @@ pub fn add_bot(home: &Path, raw_name: &str, kind_override: Option<&str>) -> anyh
 
 impl BotRecord {
     pub fn met(&self) -> bool {
-        self.a2a_url.is_some()
-            || self.last_seen_at.is_some()
-            || self.oauth_tokens.iter().any(|t| t.expires_at > now_secs())
+        self.direct() || self.signed_in()
+    }
+
+    pub fn direct(&self) -> bool {
+        self.a2a_url.is_some() || self.api_key.is_some()
+    }
+
+    pub fn signed_in(&self) -> bool {
+        self.last_seen_at.is_some() || self.oauth_tokens.iter().any(|t| t.expires_at > now_secs())
     }
 }
 
@@ -639,6 +665,7 @@ pub fn remove_bot(home: &Path, raw_name: &str) -> anyhow::Result<BotRecord> {
         });
         Ok(())
     })?;
+    questions::forget(home, &name)?;
     asks::forget(home, &name)?;
 
     Ok(removed)

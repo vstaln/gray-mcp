@@ -7,6 +7,7 @@ use crate::bots::asks::{self, AskStatus};
 use crate::bots::link;
 use crate::bots::own;
 use crate::bots::presets;
+use crate::bots::questions::{self, State};
 use crate::bots::service;
 use crate::bots::store::{BotRecord, RequestStatus, load_config, load_queue, visible_text};
 
@@ -62,17 +63,29 @@ fn one(home: &Path, bot: &BotRecord, online: Option<bool>, full: bool) -> anyhow
 
 fn chat(home: &Path, bot: &BotRecord) -> anyhow::Result<Vec<Value>> {
     let mut found = Vec::new();
+    let questions = questions::load(home);
     for a in asks::load(home).iter().filter(|a| a.bot == bot.name && (a.by.is_some() || a.friend.is_some())) {
         let state = match a.status {
-            AskStatus::Waiting if bot.a2a_url.is_none() => "waiting",
+            AskStatus::Waiting if questions.iter().any(|q| q.ask.as_ref() == Some(&a.id) && q.state == State::Open) => {
+                "stopped"
+            }
+            AskStatus::Waiting if !bot.direct() => "waiting",
             AskStatus::Waiting => "working",
             AskStatus::Answered => "done",
             AskStatus::Cancelled | AskStatus::Failed => "failed",
         };
+        let stopped = questions.iter().any(|q| q.ask.as_ref() == Some(&a.id) && q.state != State::Dropped);
+        let answer = a.answer.as_deref().map(visible_text);
+        if let Some(answer) = answer.as_ref().filter(|_| stopped) {
+            found.push(json!({
+                "id": format!("{}-end", a.id), "from": bot.display_name, "to": a.asker(), "state": "done",
+                "at": a.updated_at, "text": answer, "says": true,
+            }));
+        }
+        let answer = answer.filter(|_| !stopped);
         found.push(json!({
             "id": a.id, "from": a.asker(), "to": bot.display_name, "state": state, "at": a.created_at,
-            "text": visible_text(&a.text), "answer": a.answer.as_deref().map(visible_text),
-            "answered_at": a.answer.as_ref().map(|_| a.updated_at), "error": a.error,
+            "text": visible_text(&a.text), "answered_at": answer.as_ref().map(|_| a.updated_at), "answer": answer, "error": a.error,
         }));
     }
     for r in load_queue(home)?.requests.iter().filter(|r| r.bot == bot.name) {
@@ -88,6 +101,13 @@ fn chat(home: &Path, bot: &BotRecord) -> anyhow::Result<Vec<Value>> {
             "id": r.id, "from": bot.display_name, "to": to.unwrap_or_else(|| "Gray".into()), "state": state,
             "at": r.created_at, "text": visible_text(&r.text), "answer": r.reply.as_deref().map(visible_text),
             "answered_at": r.reply.as_ref().map(|_| r.updated_at), "error": r.error,
+        }));
+    }
+    for q in questions.iter().filter(|q| q.bot == bot.name && q.state != State::Dropped) {
+        found.push(json!({
+            "id": q.id, "from": bot.display_name, "to": "you", "at": q.created_at, "text": q.text, "choices": q.choices,
+            "state": if q.state == State::Open { "needs_you" } else { "done" }, "asks_you": true,
+            "answer": q.answer, "answered_at": q.answer.as_ref().map(|_| q.updated_at),
         }));
     }
     found.sort_by_key(|m| m["at"].as_u64());

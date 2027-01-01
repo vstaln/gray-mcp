@@ -12,6 +12,8 @@ use crate::bots::store::{
     BotRecord, load_config, load_subscriptions, now_secs, random_hex, random_token, sha256_hex, update_config,
     visible_text,
 };
+use crate::bots::wait;
+use crate::bots::wake;
 
 const TEST_WAIT: u64 = 15 * 60;
 const CHECK_EVERY: u64 = 60;
@@ -53,7 +55,11 @@ pub fn checking(bot: &BotRecord) -> bool {
 }
 
 fn wakes(home: &Path, bot: &BotRecord) -> bool {
-    bot.a2a_url.is_some() || bot.webhook_url.is_some() || bot.check_hash.is_some() || subscribed(home, bot)
+    bot.direct()
+        || bot.webhook_url.is_some()
+        || bot.check_hash.is_some()
+        || subscribed(home, bot)
+        || wait::in_touch(bot)
 }
 
 fn last_test(home: &Path, bot: &BotRecord) -> Option<Ask> {
@@ -96,7 +102,7 @@ pub fn ask_push(home: &Path, ask: &Ask) -> String {
 }
 
 pub async fn deliver(home: &Path, bot: &BotRecord, ask: &Ask) -> Vec<String> {
-    if bot.a2a_url.is_some() {
+    if bot.direct() {
         return match a2a::start(ask) {
             Ok(()) => vec!["delivered directly".into()],
             Err(e) => vec![format!("asking it directly failed: {e}")],
@@ -114,7 +120,7 @@ pub fn new_test(home: &Path, bot: &BotRecord) -> anyhow::Result<Ask> {
     asks::cancel_where(home, |a| a.bot == bot.name && a.test.is_some())?;
     let word = random_hex(4)?;
     change(home, &bot.name, |b| (b.tested_at, b.test_at) = (None, Some(now_secs())))?;
-    let first = if bot.a2a_url.is_some() {
+    let first = if bot.a2a_url.is_some() || (bot.direct() && bot.signed_in()) {
         "Call the bot_read_replies tool of your Gray connection once. Then answer"
     } else {
         "Answer it"
@@ -126,11 +132,14 @@ pub fn new_test(home: &Path, bot: &BotRecord) -> anyhow::Result<Ask> {
 
 pub async fn test(home: &Path, name: &str) -> anyhow::Result<bool> {
     let bot = record(home, name)?;
-    ensure!(service::listening(load_config(home)?.port), "connections are off; turn them on first");
+    ensure!(
+        bot.api_key.is_some() || service::listening(load_config(home)?.port),
+        "connections are off; turn them on first"
+    );
     ensure!(bot.met(), "{} is not connected yet", bot.display_name);
     let ask = new_test(home, &bot)?;
     let notes = deliver(home, &bot, &ask).await;
-    Ok(notes.iter().any(|n| n.starts_with("delivered")) || bot.check_hash.is_some())
+    Ok(notes.iter().any(|n| n.starts_with("delivered")) || bot.check_hash.is_some() || bot.wait.is_some())
 }
 
 pub fn test_soon(home: &Path, name: &str) -> anyhow::Result<()> {
@@ -147,7 +156,7 @@ pub fn record(home: &Path, name: &str) -> anyhow::Result<BotRecord> {
     load_config(home)?.bots.get(name).cloned().ok_or_else(|| anyhow!("There is no bot named '{name}'."))
 }
 
-fn change(home: &Path, name: &str, edit: impl FnOnce(&mut BotRecord)) -> anyhow::Result<()> {
+pub fn change(home: &Path, name: &str, edit: impl FnOnce(&mut BotRecord)) -> anyhow::Result<()> {
     update_config(home, |cfg| {
         edit(cfg.bots.get_mut(name).ok_or_else(|| anyhow!("There is no bot named '{name}'."))?);
         Ok(())
@@ -172,6 +181,10 @@ pub fn setup(home: &Path, name: &str, checks_itself: bool) -> anyhow::Result<Val
     let after = if awaits_hook && before != Stage::Done { before } else { stage(home, &bot) };
     let own_checks = !wakes(home, &bot);
     let next = match after {
+        Stage::Done if !bot.checks_itself && !(wake::listens(home, &bot) && (bot.wait.is_none() || wait::waiting(&bot))) => {
+            let how = presets::of(home, &bot).map(|p| p.wake_tell).unwrap_or_default();
+            format!("Setup was done, but Gray cannot wake you right now. {how}").trim_end().to_string()
+        }
         Stage::Done => "Setup is done. Gray sent you a test and you answered it. Nothing more is needed.".to_string(),
         Stage::WakeMissing => {
             let how = presets::of(home, &bot).map(|p| p.wake_tell).filter(|t| !t.is_empty()).unwrap_or_else(|| {
@@ -371,6 +384,9 @@ pub fn outcome(home: &Path, bot: &BotRecord) -> Option<Outcome> {
         (AskStatus::Answered, true) => {
             ("both", format!("Both ways work. {title} reached Gray, and Gray got its answer back."))
         }
+        (AskStatus::Answered, false) if bot.api_key.is_some() && !bot.signed_in() => {
+            ("both", format!("It works. Gray reaches {title} and gets its answers."))
+        }
         (AskStatus::Answered, false) => (
             "to_bot",
             format!(
@@ -378,7 +394,9 @@ pub fn outcome(home: &Path, bot: &BotRecord) -> Option<Outcome> {
             ),
         ),
         (AskStatus::Waiting, true) if !late => ("testing", format!("{title} reached Gray. Waiting for its answer.")),
-        (AskStatus::Waiting, false) if !late => ("testing", format!("Testing. Waiting to hear from {title}.")),
+        (AskStatus::Waiting, false) if !late || bot.api_key.is_some() => {
+            ("testing", format!("Testing. Waiting to hear from {title}."))
+        }
         (AskStatus::Waiting, true) => {
             ("to_gray", format!("One way works. {title} reaches Gray, but it has not answered Gray's test."))
         }

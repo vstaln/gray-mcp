@@ -46,7 +46,8 @@ pub async fn connect(home: &Path, raw_name: &str) -> anyhow::Result<String> {
     }
     .ok_or_else(|| anyhow!("No setup steps were found for this bot."))?;
     let title = if preset.id == presets::OTHER { name.clone() } else { preset.name.clone() };
-    let connected = existing.is_some_and(|b| !moved(&cfg, b) && b.met());
+    let connected =
+        existing.is_some_and(|b| !moved(&cfg, b) && if preset.service.is_some() { b.signed_in() } else { b.met() });
 
     let mut token = None;
     if existing.is_none() {
@@ -73,6 +74,7 @@ pub async fn connect(home: &Path, raw_name: &str) -> anyhow::Result<String> {
     }
 
     if preset.place == Place::Online {
+        ensure!(!preset.paste.is_empty(), "{title} cannot connect to Gray. Gray can only ask it, with your key.");
         return online(home, &preset, &name, &title);
     }
     let found = found(home, &preset);
@@ -345,6 +347,7 @@ pub fn turn_off(home: &Path, raw_name: &str) -> anyhow::Result<String> {
             bot.last_seen_at = None;
             bot.a2a_url = None;
             bot.a2a_token = None;
+            (bot.api_key, bot.api_account) = (None, None);
             bot.webhook_url = None;
             bot.webhook_token = None;
             bot.webhook_secret = None;

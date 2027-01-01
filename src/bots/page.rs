@@ -7,6 +7,7 @@ use anyhow::{anyhow, ensure};
 use serde_json::{Value, json};
 use url::Url;
 
+use crate::bots::api;
 use crate::bots::asks::{self, Ask, AskStatus};
 use crate::bots::cli::{approve_oauth_request, deny_oauth_request, deny_request, redirect_host, send_outbound_message};
 use crate::bots::connect::{self, Found};
@@ -16,6 +17,7 @@ use crate::bots::link::{self, Stage};
 use crate::bots::mine;
 use crate::bots::own;
 use crate::bots::presets::{self, OTHER, Place, Preset, Wake};
+use crate::bots::questions;
 use crate::bots::service;
 use crate::bots::setup::effective_public_url;
 use crate::bots::store::{
@@ -23,6 +25,8 @@ use crate::bots::store::{
     load_config, load_oauth, load_queue, new_pairing_code, now_secs, remove_bot, rotate_bot, update_config,
     validate_bot_name, visible_text, write_private,
 };
+use crate::bots::wait;
+use crate::bots::wake;
 
 const NOTE_TTL_SECS: u64 = 60;
 const APPROVE_WAIT: Duration = Duration::from_secs(3);
@@ -179,8 +183,26 @@ async fn act(home: &Path, head: &str, args: &[String]) -> anyhow::Result<String>
                 !key.contains("://") && !key.contains(char::is_whitespace) && key.len() <= 4096,
                 "what you copied does not look like a key; copy the key and try again"
             );
-            let name = edit_bot(home, arg(0)?, |bot| bot.webhook_token = Some(key))?;
+            let bot = bot_named(&load_config(home)?, arg(0)?)?.clone();
+            let fixed = preset_of(home, &bot)?.wake_url;
+            let name = edit_bot(home, arg(0)?, |bot| {
+                bot.webhook_token = Some(key);
+                bot.webhook_url = fixed.or(bot.webhook_url.take());
+            })?;
             format!("Saved the key for {name}.")
+        }
+        "key" => api::save(home, arg(0)?, &pasted()?).await?,
+        "key-page" => {
+            let bot = bot_named(&load_config(home)?, arg(0)?)?.clone();
+            let keys = preset_of(home, &bot)?.service.map(|s| s.keys).unwrap_or_default();
+            match connect::open(&keys) {
+                true => format!("Gray opened {}'s page for keys.", bot.display_name),
+                false => format!("Open {keys}"),
+            }
+        }
+        "key-clear" => {
+            api::forget(home, arg(0)?)?;
+            "Gray forgot the key. You can also delete it on the site you made it on.".into()
         }
         "wake-clear" => {
             let name = edit_bot(home, arg(0)?, |bot| {
@@ -212,6 +234,7 @@ async fn act(home: &Path, head: &str, args: &[String]) -> anyhow::Result<String>
                 format!("{one} and {two} can no longer talk to each other.")
             }
         }
+        "answer" => questions::answer(home, arg(0)?, &args[1..].join(" ")).await?,
         "send" => send(home, arg(0)?, &args[1..].join(" ")).await?,
         other => return Err(anyhow!("this page has no action called {other}")),
     })
@@ -223,6 +246,10 @@ fn add(home: &Path, name: &str) -> anyhow::Result<String> {
         !load_config(home)?.bots.contains_key(&name),
         "you already have a bot called {name}; open it to connect it again"
     );
+    if let Some(preset) = presets::find(home, &name).filter(|p| p.service.is_some()) {
+        add_bot(home, &name, None)?;
+        return Ok(format!("Added {}. Open it to give Gray a key.", preset.name));
+    }
     let sent = presets::find(home, &name).or_else(|| presets::find(home, OTHER)).is_some_and(|p| !p.message.is_empty());
     if sent {
         return connect_apart(home, "connect-now", &name);
@@ -329,13 +356,13 @@ async fn send(home: &Path, name: &str, text: &str) -> anyhow::Result<String> {
     let cfg = load_config(home)?;
     let bot = bot_named(&cfg, name)?;
     let title = &bot.display_name;
-    if bot.a2a_url.is_some() {
+    if bot.direct() {
         return Ok(match tokio::time::timeout(SEND_WAIT, send_outbound_message(home, name, text)).await {
             Ok(answer) => answer.map(|_| format!("{title} answered."))?,
             Err(_) => format!("{title} is working on it. Its answer will appear here."),
         });
     }
-    let wakes = bot.webhook_url.is_some() || link::subscribed(home, bot);
+    let wakes = bot.webhook_url.is_some() || link::subscribed(home, bot) || wait::waiting(bot);
     let later = format!("{title} will see it the next time it checks.");
     let Ok(done) = tokio::time::timeout(SEND_WAIT, send_outbound_message(home, name, text)).await else {
         return Ok(format!("Saved your message, but {title} did not respond in time. {later}"));
@@ -357,7 +384,8 @@ fn render_main(home: &Path) -> anyhow::Result<Value> {
     let online = kinds.iter().any(|(_, p)| p.as_ref().is_some_and(|p| p.place == Place::Online));
 
     let waiting = waiting_rows(home, &cfg, &queue, None)?;
-    let badge = waiting.len();
+    let asking = cfg.bots.values().filter(|b| questions::open(home, &b.name).is_some()).count();
+    let badge = waiting.len() + asking;
     let mut sections = note_section(home);
     sections.push(json!({"id": "waiting", "title": "Waiting for you", "rows": waiting}));
 
@@ -376,11 +404,14 @@ fn render_main(home: &Path) -> anyhow::Result<Value> {
             let far = ready.is_some_and(|p| p.place == Place::Online);
             let moved = connect::moved(&cfg, bot);
             let actions = match (bot.met() && !moved, automatic) {
+                (false, _) if preset.as_ref().is_some_and(|p| p.service.is_some()) => {
+                    json!([{"label": "Add its key", "page": show}])
+                }
                 (false, _) if far => json!([
                     online_button(&cfg, if moved { "Connect again" } else if bot.asked_at.is_none() { "Connect" } else { "Open it again" }, &bot.name, moved || bot.asked_at.is_none()),
                     {"label": "Details", "page": show},
                 ]),
-                (true, _) if bot.a2a_url.is_some() => json!([{"label": "Talk", "page": show}]),
+                (true, _) if bot.direct() => json!([{"label": "Talk", "page": show}]),
                 (true, _) => {
                     json!([{"label": "Open chat", "session": bot.session_id}, {"label": "Details", "page": show}])
                 }
@@ -464,8 +495,8 @@ fn render_main(home: &Path) -> anyhow::Result<Value> {
     if badge > 0 {
         page["badge"] = json!(badge);
         page["notice"] = json!(match badge {
-            1 => "A bot is waiting for your approval.".to_string(),
-            n => format!("{n} requests from bots are waiting for your approval."),
+            1 => "A bot is waiting for you.".to_string(),
+            n => format!("{n} things from bots are waiting for you."),
         });
     }
     Ok(page)
@@ -479,6 +510,7 @@ fn offer_row(cfg: &BotsConfig, p: &Preset, found: &Found) -> Value {
     let blocked = needs_address(cfg, p);
     let detail = match p.place {
         _ if p.id == OTHER => "Any other assistant that can connect to tools",
+        _ if p.service.is_some() => "Online, with your own key",
         Place::Computer if found.installed => "Found on this computer",
         Place::Computer if p.program.is_none() => "Runs on this computer",
         Place::Computer => "Not found on this computer",
@@ -487,7 +519,7 @@ fn offer_row(cfg: &BotsConfig, p: &Preset, found: &Found) -> Value {
     };
     let action = if p.id == OTHER {
         json!({"label": "Connect", "edit": "", "hint": "A short name for the bot", "save": "Connect", "argv": ["bots", "page", "add-named"]})
-    } else if p.place == Place::Online && !blocked {
+    } else if p.place == Place::Online && !blocked && p.service.is_none() {
         online_button(cfg, "Connect", &p.id, false)
     } else if found.automatic {
         connect_button("Connect", &p.id, &p.name, found.installed)
@@ -616,7 +648,8 @@ fn render_bot(home: &Path, raw_name: &str) -> anyhow::Result<Value> {
     let (test, bad) = tested(home, bot);
     about.push_str(&test);
     warn |= bad;
-    if !running {
+    let apart = preset.service.is_some() && !bot.signed_in() && bot.a2a_url.is_none();
+    if !running && !apart {
         about.push_str(" Connections are off, so it cannot reach Gray.");
     }
 
@@ -624,7 +657,8 @@ fn render_bot(home: &Path, raw_name: &str) -> anyhow::Result<Value> {
     let waiting = waiting_rows(home, &cfg, &queue, Some(&bot.name))?;
     sections.push(json!({"id": "waiting", "title": "Waiting for you", "rows": waiting}));
     let connect = connect_section(home, &cfg, bot, &preset, running);
-    if !bot.met() {
+    let keyed = preset.service.is_some();
+    if !bot.met() && !keyed {
         sections.push(connect.clone());
     }
     sections.push(reach_section(home, bot, &preset));
@@ -658,7 +692,7 @@ fn render_bot(home: &Path, raw_name: &str) -> anyhow::Result<Value> {
         .map(|r| past_row(home, r, now))
         .collect();
     sections.push(json!({"id": "past", "title": format!("Messages from {title}"), "rows": past}));
-    if bot.met() {
+    if (keyed && !preset.paste.is_empty()) || (!keyed && bot.met()) {
         sections.push(connect);
     }
 
@@ -667,19 +701,23 @@ fn render_bot(home: &Path, raw_name: &str) -> anyhow::Result<Value> {
         json!({"label": "Send a message", "edit": "", "hint": format!("Your message to {title}"), "save": "Send", "argv": ["bots", "page", "send", bot.name]}),
         json!({"label": "Remove", "confirm": "Remove it and end its access?", "argv": ["bots", "page", "remove", bot.name]}),
     ];
-    if bot.a2a_url.is_some() {
+    if bot.direct() {
         actions.remove(0);
-        actions[0]["primary"] = json!(running);
+        actions[0]["primary"] = json!(running || apart);
     }
-    if bot.off && !bot.met() {
+    if (bot.off || apart) && !bot.met() {
         actions.drain(..actions.len() - 1);
     }
     if bot.met() {
         let at = actions.len() - 1;
         actions.insert(at, json!({"label": "Turn off", "confirm": "Stop it and Gray from reaching each other?", "argv": ["bots", "page", "turn-off", bot.name]}));
-        actions.insert(at, json!({"label": if link::stage(home, bot) == Stage::Done { "Test again" } else { "Test" }, "argv": ["bots", "page", "test", bot.name]}));
+        let mut test = json!({"label": if link::stage(home, bot) == Stage::Done { "Test again" } else { "Test" }, "argv": ["bots", "page", "test", bot.name]});
+        if bot.api_key.is_some() {
+            test["confirm"] = json!("This uses a little of your plan there. Test?");
+        }
+        actions.insert(at, test);
     }
-    if !running {
+    if !running && !apart {
         actions.insert(0, json!({"label": "Turn connections on", "primary": true, "argv": ["bots", "page", "start"]}));
     }
     Ok(json!({
@@ -697,7 +735,8 @@ fn connect_section(home: &Path, cfg: &BotsConfig, bot: &BotRecord, preset: &Pres
     let blocked = needs_address(cfg, preset);
     let (token, code) = (preset.steps.contains("{token}"), preset.steps.contains("{code}"));
     if preset.place == Place::Online && !blocked {
-        let again = bot.met() && !connect::moved(cfg, bot);
+        let keyed = preset.service.is_some();
+        let again = (if keyed { bot.signed_in() } else { bot.met() }) && !connect::moved(cfg, bot);
         let actions = if again { Vec::new() } else { vec![online_button(cfg, "Connect", &bot.name, true)] };
         let rest = preset.steps.lines().skip_while(|l| !l.starts_with("When Gray asks")).skip(1).map(ended);
         let by_message = !preset.message.is_empty();
@@ -719,10 +758,23 @@ fn connect_section(home: &Path, cfg: &BotsConfig, bot: &BotRecord, preset: &Pres
         .collect();
         return json!({
             "id": "connect",
-            "title": format!("How to connect {title}"),
-            "text": if again { format!("{title} is connected.") } else { listed(&steps) },
+            "title": if keyed { format!("Let {title} write to Gray too") } else { format!("How to connect {title}") },
+            "text": match again {
+                true => format!("{title} is connected."),
+                false if keyed => format!("Not needed for asking {title}. With it, {title} can also ask Gray and your own bots, and you approve each message.\n\n{}", listed(&steps)),
+                false => listed(&steps),
+            },
             "actions": actions,
         });
+    }
+    if preset.service.is_some() {
+        let text = match bot.signed_in() {
+            true => format!("{title} is connected, but it needs Gray's public address to reach it."),
+            false => format!(
+                "Not needed for asking {title}. With it, {title} can also ask Gray and your own bots, and you approve each message. It needs a public address, which Connection settings on the Bots page can turn on."
+            ),
+        };
+        return json!({"id": "connect", "title": format!("Let {title} write to Gray too"), "text": text, "actions": [set_address("Set my own address", false)]});
     }
     let mut steps = Vec::new();
     if !running {
@@ -794,16 +846,45 @@ fn reach_section(home: &Path, bot: &BotRecord, preset: &Preset) -> Value {
     let checks = format!("{title} sees Gray's messages when it next checks for them.");
     let name = &bot.name;
     let mut actions = Vec::new();
-    if bot.a2a_url.is_some() {
-        return json!({"id": "reach", "title": format!("How Gray reaches {title}"), "text": "Gray talks to it directly and gets its answers back.", "actions": []});
+    if let Some(service) = preset.service.as_ref().filter(|_| bot.a2a_url.is_none()) {
+        let text = match bot.api_key.is_some() {
+            true => format!(
+                "Gray asks {title} with your key and gets its answers back. Each new question uses your plan there. The key stays on this computer."
+            ),
+            false => {
+                actions.push(json!({"label": "Open the page for keys", "argv": ["bots", "page", "key-page", name]}));
+                actions.push(
+                    json!({"label": "Save what I copied", "primary": true, "argv": ["bots", "page", "key", name]}),
+                );
+                let steps: Vec<String> = service.steps.lines().map(str::to_string).collect();
+                listed(&steps)
+            }
+        };
+        if bot.api_key.is_some() || bot.api_account.is_some() {
+            actions.push(json!({"label": "Forget the key", "confirm": "Forget the key?", "argv": ["bots", "page", "key-clear", name]}));
+        }
+        return json!({"id": "reach", "title": format!("How Gray reaches {title}"), "text": text, "actions": actions});
     }
-    let mut text = if bot.webhook_url.is_some() {
+    if bot.a2a_url.is_some() {
+        let text = "Gray talks to it directly and gets its answers back. If it is offline, Gray sends what your bots asked it once it is back.";
+        return json!({"id": "reach", "title": format!("How Gray reaches {title}"), "text": text, "actions": []});
+    }
+    let task = bot.webhook_url.as_deref().is_some_and(|u| u.contains("/v1/claude_code/routines/"));
+    let mut text = if wait::waiting(bot) {
+        format!("{title} is waiting for Gray, so it answers within about a minute.")
+    } else if task {
+        format!("Gray starts a Claude scheduled task as soon as there is a message, and it answers for {title}.")
+    } else if bot.webhook_url.is_some() {
         format!("Gray wakes {title} as soon as there is a message for it.")
     } else if bot.check_hash.is_some() {
         match link::checking(bot) {
             true => format!("{title} asks Gray for news about once a minute."),
             false => format!("{title} was given a check to install, but Gray has not heard from it recently."),
         }
+    } else if bot.wait.is_some() {
+        format!(
+            "{title} has stopped waiting for Gray, so it only answers when it checks in. In your chat with it, say: Set up Gray."
+        )
     } else if link::subscribed(home, bot) {
         format!("{title} asked to hear about new messages, so Gray tells it right away.")
     } else {
@@ -811,17 +892,20 @@ fn reach_section(home: &Path, bot: &BotRecord, preset: &Preset) -> Value {
             Wake::Events => {
                 format!("{checks} Once it subscribes to messages from Gray, it hears about them right away.")
             }
-            Wake::Webhook if !preset.wake_steps.is_empty() => format!("{checks} Gray can also wake it."),
+            Wake::Webhook if !preset.wake_steps.is_empty() => format!("{checks} There is also a faster way."),
             Wake::Webhook => checks,
             Wake::Checks => format!("{checks} Gray cannot wake it, so an answer can take a while."),
         }
     };
-    if preset.wake == Wake::Webhook && !preset.wake_steps.is_empty() {
+    let covered = wait::waiting(bot) && bot.webhook_url.is_none();
+    if preset.wake == Wake::Webhook && !preset.wake_steps.is_empty() && !covered {
         let by_command = preset.wake_steps.contains("`gray bots ");
         if bot.webhook_url.is_none() {
             let mut steps: Vec<String> =
                 preset.wake_steps.lines().map(|line| line.replace("{name}", &bot.name)).collect();
-            if !by_command {
+            if preset.wake_url.is_some() {
+                steps.push("Copy the key and press Save copied key.".into());
+            } else if !by_command {
                 steps.push("To do that, copy the address and press Save copied address. Then copy the key and press Save copied key.".into());
             }
             let steps = if steps.len() == 1 { steps.remove(0) } else { listed(&steps) };
@@ -837,8 +921,10 @@ fn reach_section(home: &Path, bot: &BotRecord, preset: &Preset) -> Value {
             text.push_str(" No key is saved. If the address came with one, copy it and press Save copied key.");
         }
         if !by_command {
-            actions.push(json!({"label": "Save copied address", "argv": ["bots", "page", "wake-address", name]}));
-            if bot.webhook_url.is_some() {
+            if preset.wake_url.is_none() {
+                actions.push(json!({"label": "Save copied address", "argv": ["bots", "page", "wake-address", name]}));
+            }
+            if bot.webhook_url.is_some() || preset.wake_url.is_some() {
                 actions.push(json!({"label": "Save copied key", "argv": ["bots", "page", "wake-key", name]}));
             }
         }
@@ -867,6 +953,8 @@ fn waiting_on(home: &Path) -> Vec<String> {
     if let Ok(oauth) = load_oauth(home) {
         names.extend(open_sign_ins(&oauth).map(|p| p.bot_hint.as_deref().map_or_else(|| redirect_host(p), named)));
     }
+    names.extend(bots.values().filter(|b| questions::open(home, &b.name).is_some()).map(|b| b.display_name.clone()));
+    names.sort();
     names.dedup();
     names
 }
@@ -874,6 +962,9 @@ fn waiting_on(home: &Path) -> Vec<String> {
 fn waiting_rows(home: &Path, cfg: &BotsConfig, queue: &[BotRequest], only: Option<&str>) -> anyhow::Result<Vec<Value>> {
     let now = now_secs();
     let mut rows = Vec::new();
+    for bot in cfg.bots.values().filter(|b| only.is_some_and(|o| o == b.name)) {
+        rows.extend(questions::open(home, &bot.name).map(|q| questions::row(home, &q, bot)));
+    }
     let messages = queue.iter().filter(|r| r.status == RequestStatus::Pending && only.is_none_or(|b| b == r.bot));
     for r in messages {
         let from = cfg.bots.get(&r.bot).map_or(r.bot.as_str(), |b| b.display_name.as_str());
@@ -994,8 +1085,14 @@ fn state(
     if own().any(|r| r.status == RequestStatus::Pending) {
         return ("Waiting for your approval".into(), true);
     }
+    if let Some(question) = questions::open(home, &bot.name) {
+        return (format!("Asks you: {}", short(&question.text, 120)), true);
+    }
     if !bot.met() && bot.off {
         return ("Turned off.".into(), false);
+    }
+    if !bot.met() && preset.is_some_and(|p| p.service.is_some()) {
+        return ("Not connected yet. Gray needs a key from you.".into(), false);
     }
     if !bot.met() {
         return match preset.is_some_and(|p| needs_address(cfg, p)) {
@@ -1026,11 +1123,16 @@ fn state(
         Some(at) => format!("last seen {}", ago(at, now_secs())),
         None => "not seen yet".into(),
     };
+    let known = if bot.api_key.is_some() && !bot.signed_in() { "Gray has your key" } else { "Signed in" };
+    let seen = if bot.signed_in() || bot.a2a_url.is_some() { format!(", {seen}") } else { String::new() };
     let seen = match link::stage(home, bot) {
-        Stage::Done => format!("Connected, {seen}."),
-        Stage::Testing => format!("Signed in, {seen}. Waiting for {} to answer a test.", bot.display_name),
-        Stage::Failed => return (format!("Signed in, {seen}. {} did not answer the test.", bot.display_name), true),
-        Stage::Untested | Stage::WakeMissing => format!("Signed in, {seen}. Not tested yet."),
+        Stage::Done => match wake::asleep(home, bot) {
+            Some(why) => return (format!("Connected{seen}.\n{why}"), true),
+            None => format!("Connected{seen}."),
+        },
+        Stage::Testing => format!("{known}{seen}. Waiting for {} to answer a test.", bot.display_name),
+        Stage::Failed => return (format!("{known}{seen}. {} did not answer the test.", bot.display_name), true),
+        Stage::Untested | Stage::WakeMissing => format!("{known}{seen}. Not tested yet."),
     };
     match own().next_back().map(|r| r.status) {
         Some(RequestStatus::Running) => (format!("{seen} Gray is working on its message."), false),
@@ -1041,6 +1143,9 @@ fn state(
 
 fn ask_row(ask: &Ask, now: u64) -> Value {
     let detail = match ask.status {
+        AskStatus::Waiting if ask.held => {
+            format!("{} asked {}. Gray sends it when the bot is back", ask.asker(), ago(ask.created_at, now))
+        }
         AskStatus::Waiting => format!("{} asked {}, no answer yet", ask.asker(), ago(ask.created_at, now)),
         AskStatus::Answered => format!("{} asked, answered {}", ask.asker(), ago(ask.updated_at, now)),
         AskStatus::Cancelled => format!("Cancelled {}", ago(ask.updated_at, now)),

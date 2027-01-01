@@ -23,6 +23,16 @@ pub enum Wake {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Service {
+    pub speaks: String,
+    pub url: String,
+    pub keys: String,
+    pub steps: String,
+    #[serde(default)]
+    pub account: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Preset {
     pub id: String,
     pub name: String,
@@ -33,6 +43,10 @@ pub struct Preset {
     pub steps: String,
     #[serde(default)]
     pub wake_steps: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_url: Option<String>,
+    #[serde(default)]
+    pub waits: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logo: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -71,6 +85,8 @@ pub struct Preset {
     pub turn_off_input: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub copy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<Service>,
 }
 
 impl Preset {
