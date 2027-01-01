@@ -11,6 +11,7 @@ use super::ask::Asking;
 use super::keep::{self, Bot, Today};
 use super::look::{self, COLORS, Look, NAMES, Pick, clean, styled, suited, surprise, text, threaded, with};
 use super::news::{self, Heard, State};
+use super::pack::Pack;
 use super::paint::{Card, partner, standing};
 use super::shape::{Model, Part, model, parts_of};
 use super::thread::{Loom, loom, strung};
@@ -210,6 +211,8 @@ pub enum Act {
     Change,
     Chat,
     Pause,
+    Start,
+    Share,
     New,
     Connect,
     Settings,
@@ -451,6 +454,18 @@ impl Wall {
             Act::Pause => {
                 let (home, own) = (self.home.clone(), bot.bot);
                 self.shared.apart("Could not do that", move || keep::pause(&home, &own, !own.paused));
+            }
+            Act::Start => {
+                (self.edit, self.typed) = (Some(Field::When), bot.wants.clone());
+                self.finish();
+            }
+            Act::Share => {
+                self.note = match Pack::of(&bot, "", &[], "").and_then(|p| p.save(None)) {
+                    Ok(path) => {
+                        format!("Done. It is {}. Send it to anyone, and they ask Gray to add it.", path.display())
+                    }
+                    Err(e) => keep::tidy(&format!("{e:#}"), 200),
+                }
             }
             Act::Set(key, value) => self.change(with(&bot.look, key, &value)),
             Act::Shuffle => {

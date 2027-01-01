@@ -21,6 +21,9 @@ pub struct Bot {
     pub session: String,
     pub wake: Option<String>,
     pub paused: bool,
+    pub wants: String,
+    pub needs: Vec<String>,
+    pub by: String,
     pub(super) since: String,
 }
 
@@ -64,6 +67,9 @@ fn load(home: &Path, id: &str) -> Option<Bot> {
         id: id.into(),
         name: Some(text("name")).filter(|n| !n.is_empty()).unwrap_or_else(|| id.into()),
         when: text("when"),
+        wants: text("wants"),
+        by: text("by"),
+        needs: serde_json::from_value(said.get("needs").cloned().unwrap_or_default()).unwrap_or_default(),
         session: Some(text("session")).filter(plain).unwrap_or_default(),
         wake: Some(text("wake")).filter(|w| !w.is_empty()),
         paused: said.get("paused") == Some(&json!(true)),
@@ -250,12 +256,12 @@ pub fn run_at(home: &Path, bot: &Bot, when: &str) -> anyhow::Result<String> {
             note = "It starts once the gateway runs: gray gateway install".into();
         }
     }
-    save(home, &bot.id, json!({"when": when, "wake": wake, "paused": false}))?;
+    save(home, &bot.id, json!({"when": when, "wake": wake, "paused": false, "wants": ""}))?;
     let Some(old) = &bot.wake else { return Ok(note) };
     if let Err(e) = gray(&["cron", "remove", old]).map(drop)
         && !e.to_string().contains("unknown cron job")
     {
-        save(home, &bot.id, json!({"when": bot.when, "wake": old, "paused": bot.paused}))?;
+        save(home, &bot.id, json!({"when": bot.when, "wake": old, "paused": bot.paused, "wants": bot.wants}))?;
         if let Some(wake) = &wake {
             gray(&["cron", "remove", wake])?;
         }

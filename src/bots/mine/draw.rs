@@ -3,6 +3,7 @@ use serde_json::{Value, json};
 
 use super::look::{COLORS, choices, color, styled, text, threaded, with};
 use super::news::{Heard, State};
+use super::pack::missing;
 use super::wall::{Act, Field, PANEL, Shown, TINTS, Wall, bright};
 
 const LETTER: f64 = 0.53;
@@ -279,7 +280,12 @@ impl Wall {
             Some(out) if out.status == "not_connected" => facts.push(("Now", "not connected".to_string())),
             Some(out) => facts.push(("Now", out.status.clone())),
             None if bot.paused => facts.push(("Works", "paused".into())),
-            None if bot.when.is_empty() => facts.push(("Works", "when you ask".into())),
+            None if bot.when.is_empty() => {
+                facts.push(("Works", "when you ask".into()));
+                if !bot.wants.is_empty() {
+                    facts.push(("Off", bot.wants.clone()));
+                }
+            }
             None => {
                 facts.push(("Works", bot.when.clone()));
                 if today.most > 0 {
@@ -287,6 +293,10 @@ impl Wall {
                     facts.push(("Today", format!("{word} {} of {} times", today.runs, today.most)));
                 }
             }
+        }
+        let missing = missing(&self.home, &bot.needs);
+        if !missing.is_empty() {
+            facts.push(("Needs", missing.join(", ")));
         }
         for (title, said) in facts {
             self.label(pad, y, 13., title, "mute");
@@ -299,6 +309,8 @@ impl Wall {
             self.button(pad + 92., y, 92., "Settings", Act::Settings, "text");
         } else if bot.wake.is_some() {
             self.button(pad + 92., y, 84., if bot.paused { "Resume" } else { "Pause" }, Act::Pause, "text");
+        } else if !bot.wants.is_empty() {
+            self.button(pad + 92., y, 84., "Turn on", Act::Start, "text");
         }
         if !self.note.is_empty() {
             for (k, line) in wrap(&self.note.clone(), inner, 12., 3).iter().enumerate() {
@@ -556,6 +568,10 @@ impl Wall {
             (_, true) => self.button(last, y, third, "Sure?", Act::Remove, "del"),
             (_, false) => self.button(last, y, third, "Remove", Act::Remove, "text"),
         }
+        if bot.outside.is_none() {
+            y += 42.;
+            self.button(x, y, w, "Share as a file", Act::Share, "text");
+        }
         y + 34.
     }
 
@@ -567,12 +583,22 @@ impl Wall {
             Some((_, when)) => format!("{when} (saving…)"),
             None if field && self.typed.is_empty() => "▏every 1h, daily 9am, weekdays 9:00".into(),
             None if field => format!("{}▏", self.typed),
+            None if bot.when.is_empty() && !bot.wants.is_empty() => format!("Off: {}", bot.wants),
             None if bot.when.is_empty() => "Works only when you ask".into(),
             None => short(&bot.when, w, 13.),
         };
         self.label(x, y, 13., &when, if field || !bot.when.is_empty() { "text" } else { "mute" });
         y += 25.;
         let today = self.shared.get().today.get(&bot.id).copied().unwrap_or_default();
+        if bot.when.is_empty() && !bot.wants.is_empty() {
+            self.button(x + w - 84., y - 32., 84., "Turn on", Act::Start, "text");
+        }
+        let missing = missing(&self.home, &bot.needs);
+        if !missing.is_empty() {
+            let said = format!("Needs plugins you don't have: {}", missing.join(", "));
+            self.label(x, y, 13., &short(&said, w, 13.), "warn");
+            y += 25.;
+        }
         if bot.when.is_empty() || today.most == 0 {
             return y;
         }
