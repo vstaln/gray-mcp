@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -293,6 +294,26 @@ pub fn daily(home: &Path, bot: &Bot, most: Option<u64>) -> anyhow::Result<Today>
     let said = object(&gray(&[&["cron", "limit", &chat], most.as_deref().as_slice()].concat())?)?;
     let count = |key: &str| said[key].as_u64().unwrap_or_default();
     Ok(Today { most: count("per_day"), runs: count("runs"), stopped: said["stopped"] == true })
+}
+
+fn day() -> String {
+    chrono::Local::now().date_naive().to_string()
+}
+
+pub fn save_today(home: &Path, all: &HashMap<String, Today>) -> anyhow::Result<()> {
+    let all: Map<String, Value> = all.iter().map(|(id, t)| (id.clone(), json!([t.most, t.runs, t.stopped]))).collect();
+    write(&folder(home).join(".today.json"), &json!({"day": day(), "bots": all}))
+}
+
+pub fn known_today(home: &Path) -> HashMap<String, Today> {
+    let kept = read(&folder(home).join(".today.json")).unwrap_or_default();
+    let all = kept.get("bots").filter(|_| kept.get("day") == Some(&json!(day()))).and_then(Value::as_object);
+    let one = |said: &Value| Today {
+        most: said[0].as_u64().unwrap_or_default(),
+        runs: said[1].as_u64().unwrap_or_default(),
+        stopped: said[2] == true,
+    };
+    all.into_iter().flatten().map(|(id, said)| (id.clone(), one(said))).collect()
 }
 
 pub fn pause(home: &Path, bot: &Bot, on: bool) -> anyhow::Result<()> {

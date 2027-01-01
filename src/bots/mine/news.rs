@@ -40,7 +40,13 @@ pub fn waits(text: &str) -> bool {
 }
 
 pub fn plain(text: &str) -> String {
-    let lines = text.lines().map(str::trim).map(|l| l.strip_prefix(['-', '•']).unwrap_or(l));
+    let mut lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    if waits(text) {
+        while lines.last().is_some_and(|l| item(l).is_some()) {
+            lines.pop();
+        }
+    }
+    let lines = lines.into_iter().map(|l| l.strip_prefix(['-', '•']).unwrap_or(l));
     let text: String = lines.collect::<Vec<_>>().join(" ").chars().filter(|c| !matches!(c, '*' | '`' | '#')).collect();
     keep::tidy(&text, 300)
 }
@@ -91,7 +97,7 @@ pub fn news(home: &Path, bots: &[Bot]) -> anyhow::Result<HashMap<String, Heard>>
     for bot in bots.iter().filter(|b| b.has_chat(home)) {
         let Ok(about) = std::fs::metadata(bot.chat_file(home)) else { continue };
         let moved = about.modified().ok().and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok());
-        let stamp = json!([2, bot.session, moved.unwrap_or_default().as_micros() as u64, about.len()]);
+        let stamp = json!([4, bot.session, moved.unwrap_or_default().as_micros() as u64, about.len()]);
         chats.insert(bot.id.clone(), (bot.session.clone(), stamp));
     }
     let mut known = keep::read(&kept).unwrap_or_default();
