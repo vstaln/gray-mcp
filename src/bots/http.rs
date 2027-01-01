@@ -22,6 +22,7 @@ use crate::bots::asks::{self, AskStatus};
 use crate::bots::deliver::{
     MAX_FETCH_BYTES, build_pinned_client, notify_owner, read_capped, validate_public_https_url, verify_event_callback,
 };
+use crate::bots::own;
 use crate::bots::presets;
 use crate::bots::setup::detect_tailscale_host;
 use crate::bots::store::{
@@ -1290,6 +1291,10 @@ fn handle_tools_list(bot: &BotRecord) -> Value {
                         "message": {
                             "type": "string",
                             "description": "The message or request to leave for Gray."
+                        },
+                        "to": {
+                            "type": "string",
+                            "description": "The name of one of the owner's own bots in Gray, if the message is for that bot and it gave you its name."
                         }
                     },
                     "required": ["message"],
@@ -1371,8 +1376,8 @@ async fn handle_tools_call(
 
     match tool_name {
         "bot_send_message" => {
-            if obj.keys().any(|k| k != "message") {
-                return Err((-32602, "unexpected argument; only 'message' is allowed".into(), None));
+            if obj.keys().any(|k| k != "message" && k != "to") {
+                return Err((-32602, "unexpected argument; only 'message' and 'to' are allowed".into(), None));
             }
             let message = obj.get("message").and_then(Value::as_str).unwrap_or("").trim();
             if message.is_empty() {
@@ -1381,11 +1386,17 @@ async fn handle_tools_call(
             if message.len() > MAX_MESSAGE_BYTES {
                 return Err((-32602, "message exceeds 32 KiB limit".into(), None));
             }
+            let to = obj.get("to").and_then(Value::as_str).filter(|t| !t.trim().is_empty());
+            let own = to.and_then(|t| own::find(&st.home, t));
+            if to.is_some() && own.is_none() {
+                return Ok(tool_error("No bot of that name is here. Leave 'to' out to write to Gray itself."));
+            }
             let req_id = random_token("req_", 8).map_err(|e| (-32603, e.to_string(), None))?;
             let now = now_secs();
             let item = BotRequest {
                 id: req_id.clone(),
                 bot: bot.name.clone(),
+                to: own.map(|o| o.id),
                 text: message.to_string(),
                 status: RequestStatus::Pending,
                 created_at: now,

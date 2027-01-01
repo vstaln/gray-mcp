@@ -56,12 +56,21 @@ pub async fn deliver(home: &Path, id: &str) -> anyhow::Result<()> {
         .find(|a| a.id == id && a.status == AskStatus::Waiting)
         .ok_or_else(|| anyhow!("There is no waiting question with that id."))?;
     let bot = load_config(home)?.bots.remove(&ask.bot).ok_or_else(|| anyhow!("no bot named '{}'", ask.bot))?;
-    let mut out = talk(&bot, &ask.id, &ask.text, ask.context.as_deref()).await;
+    let mut out = talk(&bot, &ask.id, &letter(&bot, ask), ask.context.as_deref()).await;
     let closed = out.as_ref().is_ok_and(|r| r.error.as_deref() == Some(REJECTED));
     if closed && ask.context.is_some() && ask.by.as_deref() == Some(YOU) {
         out = talk(&bot, &format!("{id}-2"), &recap(&all, ask), None).await;
     }
     asks::finish(home, id, out.unwrap_or_else(|e| Reply { error: Some(e.to_string()), ..Reply::default() }))
+}
+
+fn letter(bot: &BotRecord, ask: &Ask) -> String {
+    let Some(from) = &ask.from else { return ask.text.clone() };
+    let back = match bot.last_seen_at {
+        Some(_) => format!(" To write to it later, use bot_send_message with to: \"{from}\"."),
+        None => String::new(),
+    };
+    format!("[From {from}, a bot of the same person, in Gray.{back}]\n\n{}", ask.text)
 }
 
 fn recap(all: &[Ask], ask: &Ask) -> String {

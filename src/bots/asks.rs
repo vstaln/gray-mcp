@@ -3,7 +3,8 @@ use std::path::Path;
 use anyhow::{anyhow, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::bots::a2a::Reply;
+use crate::bots::a2a::{Reply, YOU};
+use crate::bots::own;
 use crate::bots::store::{bots_dir, lock, now_secs, random_token, write_private};
 
 pub const MAX_ANSWER_BYTES: usize = 32 * 1024;
@@ -31,9 +32,21 @@ pub struct Ask {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+impl Ask {
+    pub fn asker(&self) -> &str {
+        match (&self.from, self.by.as_deref()) {
+            (Some(name), _) => name,
+            (None, Some(YOU)) => "You",
+            _ => "Gray",
+        }
+    }
 }
 
 fn read(home: &Path) -> anyhow::Result<Vec<Ask>> {
@@ -71,6 +84,7 @@ pub fn create(home: &Path, bot: &str, text: &str, by: Option<&str>, context: Opt
         updated_at: now,
         answer: None,
         by: by.map(str::to_string),
+        from: by.and_then(|session| own::of_session(home, session)).map(|o| o.name),
         context,
         error: None,
     };

@@ -8,6 +8,7 @@ use chrono::Utc;
 use serde_json::{Value, json};
 use url::Url;
 
+use crate::bots::own::Own;
 use crate::bots::presets;
 use crate::bots::store::{
     APPROVED_PREFIX, BotRecord, bot_workdir, ct_eq_str, decode_whsec, ensure_bot_session, hmac_sha256_b64,
@@ -29,18 +30,28 @@ pub fn wrap_approved_prompt(bot: &BotRecord, label: &str, text: &str) -> anyhow:
     ))
 }
 
-pub async fn run_bot_turn(home: &Path, bot: &BotRecord, message: &str) -> anyhow::Result<String> {
+pub async fn run_bot_turn(home: &Path, bot: &BotRecord, own: Option<&Own>, message: &str) -> anyhow::Result<String> {
     ensure_bot_session(home, &bot.session_id, &bot.display_name)?;
+    let (session, folder) = match own {
+        Some(own) => (&own.session, own.folder(home).ok_or_else(|| anyhow!("{} has no chat yet", own.name))?),
+        None => (&bot.session_id, bot_workdir(home, &bot.session_id)),
+    };
+    let standing = own.map(|o| o.standing(home)).unwrap_or_default();
     let gray_bin = std::env::var("GRAY_BIN").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "gray".into());
     let wrapped = wrap_approved_prompt(bot, &presets::label(home, bot), message)?;
     let mut cmd = tokio::process::Command::new(&gray_bin);
-    cmd.args(["-p", &wrapped, "--json", "--session", &bot.session_id])
-        .current_dir(bot_workdir(home, &bot.session_id))
+    cmd.args(["-p", &wrapped, "--json", "--session", session])
+        .current_dir(folder)
         .env("GRAY_HOME", home)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    for key in ["provider", "model"] {
+        if let Some(set) = standing[key].as_str() {
+            cmd.args([&format!("--{key}"), set]);
+        }
+    }
     let child = cmd.spawn().with_context(|| format!("spawn {gray_bin}"))?;
     let output = tokio::time::timeout(TURN_TIMEOUT, child.wait_with_output())
         .await
