@@ -407,7 +407,7 @@ impl Wall {
         self.most = (self.scroll - y + 16.).max(0.);
         self.scroll = self.scroll.min(self.most);
         let fresh = out.status == "not_connected";
-        if all.is_empty() && (chat.is_some() || fresh) {
+        if all.is_empty() && chat.is_some() {
             let hint = match fresh {
                 true => format!("{} is not connected yet.", bot.name),
                 false => format!("Say something to {}, or wait until it asks one of your bots.", bot.name),
