@@ -225,6 +225,8 @@ https or http on this computer, with `--token` for a Bearer header and
 `--secret` for an `X-Webhook-Signature-V2` signature of `X-Webhook-Timestamp`, a full
 stop and the body.
 
+![Talking to Hermes from the Bots page](assets/talking-to-hermes.png)
+
 **Talking directly.** Hermes, OpenClaw and any other bot that speaks
 [A2A](https://a2a-protocol.org) 1.0 get Gray's questions at once and their
 answers come back by themselves. `gray bots connect hermes` sets it up. For

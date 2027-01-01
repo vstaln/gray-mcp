@@ -347,6 +347,7 @@ fn render_main(home: &Path) -> anyhow::Result<Value> {
                     online_button(&cfg, if moved { "Connect again" } else if bot.asked_at.is_none() { "Connect" } else { "Copy address again" }, &bot.name, moved || bot.asked_at.is_none()),
                     {"label": "Details", "page": show},
                 ]),
+                (true, _) if bot.a2a_url.is_some() => json!([{"label": "Talk", "page": show}]),
                 (true, _) => {
                     json!([{"label": "Open chat", "session": bot.session_id}, {"label": "Details", "page": show}])
                 }
@@ -582,12 +583,13 @@ fn render_bot(home: &Path, raw_name: &str) -> anyhow::Result<Value> {
 
     let now = now_secs();
     let mut asked: Vec<Ask> = asks::load(home).into_iter().filter(|a| a.bot == bot.name).collect();
+    asked.reverse();
     asked.sort_by_key(|a| std::cmp::Reverse(a.created_at));
     let asked: Vec<Value> = asked.iter().take(RECENT).map(|a| ask_row(a, now)).collect();
     sections.push(json!({
         "id": "asks",
-        "title": "Questions from Gray",
-        "empty": format!("Gray has not asked {title} anything yet."),
+        "title": if bot.a2a_url.is_some() { "Conversation" } else { "Questions from Gray" },
+        "empty": format!("Nobody has asked {title} anything yet."),
         "rows": asked,
     }));
     let past: Vec<Value> = queue
@@ -607,6 +609,10 @@ fn render_bot(home: &Path, raw_name: &str) -> anyhow::Result<Value> {
         json!({"label": "Send a message", "edit": "", "hint": format!("Your message to {title}"), "save": "Send", "argv": ["bots", "page", "send", bot.name]}),
         json!({"label": "Remove", "confirm": "Remove it and end its access?", "argv": ["bots", "page", "remove", bot.name]}),
     ];
+    if bot.a2a_url.is_some() {
+        actions.remove(0);
+        actions[0]["primary"] = json!(true);
+    }
     if !running {
         actions.insert(0, json!({"label": "Turn bots on", "primary": true, "argv": ["bots", "page", "start"]}));
     }

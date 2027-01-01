@@ -27,9 +27,9 @@ use crate::bots::presets;
 use crate::bots::setup::detect_tailscale_host;
 use crate::bots::store::{
     BotRecord, BotRequest, BotsConfig, EventSubscription, OAuthClient, OAuthState, OAuthTokenRecord, PendingAuth,
-    RequestStatus, authenticate_bearer, canonical_json, consume_pairing_code, ct_eq_str, decode_whsec, load_config,
-    load_oauth, load_queue, now_secs, random_token, read_bot_transcript, sha256_b64url, sha256_hex, update_config,
-    update_oauth, update_queue, update_subscriptions, visible_text,
+    RequestStatus, authenticate_bearer, canonical_json, consume_pairing_code, ct_eq_str, decode_whsec,
+    ensure_bot_session, load_config, load_oauth, load_queue, now_secs, random_token, read_bot_transcript,
+    sha256_b64url, sha256_hex, update_config, update_oauth, update_queue, update_subscriptions, visible_text,
 };
 
 pub const MAX_BODY_BYTES: usize = 64 * 1024;
@@ -246,6 +246,9 @@ fn check_content_length(headers: &HeaderMap) -> Result<(), Response> {
 
 pub async fn serve(home: PathBuf, port: u16, public_url: Option<String>) -> anyhow::Result<()> {
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    for bot in load_config(&home)?.bots.values() {
+        ensure_bot_session(&home, &bot.session_id, &bot.display_name)?;
+    }
     let tunnel_home = public_url.is_none().then(|| home.clone());
     let state = Arc::new(ServerState {
         home,
