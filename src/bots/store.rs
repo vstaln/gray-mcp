@@ -83,6 +83,8 @@ pub struct BotsConfig {
     pub tunnel: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tunnel_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tailscale_url: Option<String>,
     #[serde(default)]
     pub allowed_hosts: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -97,7 +99,7 @@ impl BotsConfig {
     }
 
     pub fn address(&self) -> Option<&str> {
-        self.own_address().or(self.tunnel_url.as_deref())
+        self.own_address().or(self.tailscale_url.as_deref()).or(self.tunnel_url.as_deref())
     }
 }
 
@@ -112,6 +114,7 @@ impl Default for BotsConfig {
             public_url: None,
             tunnel: false,
             tunnel_url: None,
+            tailscale_url: None,
             allowed_hosts: Vec::new(),
             asks_per_day: None,
             bots: BTreeMap::new(),

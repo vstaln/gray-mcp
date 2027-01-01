@@ -11,6 +11,7 @@ use crate::bots::asks::{self, AskStatus};
 use crate::bots::connect;
 use crate::bots::data;
 use crate::bots::deliver::{push_reply_to_bot, run_bot_turn, webhook_client};
+use crate::bots::fixed;
 use crate::bots::http;
 use crate::bots::own;
 use crate::bots::page;
@@ -64,6 +65,8 @@ pub enum BotsCmd {
     Url {
         #[arg(help = "An https address that leads to this computer")]
         url: Option<String>,
+        #[arg(long, help = "Use a Tailscale address, which stays the same")]
+        tailscale: bool,
         #[arg(long, help = "Forget the saved address")]
         clear: bool,
     },
@@ -231,9 +234,14 @@ pub async fn run(cmd: BotsCmd) -> anyhow::Result<()> {
             let bot = cfg.bots.get(&name).ok_or_else(|| anyhow!("no bot named '{name}'"))?;
             print!("{}", format_setup_instructions(&cfg, bot));
         }
-        BotsCmd::Url { url, clear } => {
+        BotsCmd::Url { url, tailscale, clear } => {
             let cfg = load_config(&home)?;
+            if tailscale {
+                println!("{}", fixed::turn_on(&home)?);
+                return Ok(());
+            }
             if clear {
+                fixed::turn_off(&home)?;
                 update_config(&home, |cfg| {
                     cfg.public_url = None;
                     cfg.tunnel = false;

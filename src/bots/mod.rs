@@ -4,6 +4,7 @@ pub mod cli;
 pub mod connect;
 pub mod data;
 pub mod deliver;
+pub mod fixed;
 pub mod http;
 pub mod own;
 pub mod page;

@@ -11,10 +11,11 @@ use crate::bots::asks::{self, Ask, AskStatus};
 use crate::bots::cli::{approve_oauth_request, deny_oauth_request, deny_request, redirect_host, send_outbound_message};
 use crate::bots::connect::{self, Found};
 use crate::bots::deliver::webhook_client;
+use crate::bots::fixed;
 use crate::bots::own;
 use crate::bots::presets::{self, OTHER, Place, Preset, Wake};
 use crate::bots::service;
-use crate::bots::setup::{effective_public_url, tunnel_commands};
+use crate::bots::setup::effective_public_url;
 use crate::bots::store::{
     BotRecord, BotRequest, BotsConfig, PAIRING_TTL_SECS, PendingAuth, RequestStatus, add_bot, bots_dir, load_config,
     load_oauth, load_queue, load_subscriptions, new_pairing_code, now_secs, remove_bot, rotate_bot, update_config,
@@ -126,12 +127,6 @@ async fn act(home: &Path, head: &str, args: &[String]) -> anyhow::Result<String>
             ensure!(copy_to_clipboard(&format!("{base}/mcp")), NO_CLIPBOARD);
             "Copied the public address.".into()
         }
-        "copy-command" => {
-            let (tailscale, cloudflare) = tunnel_commands(load_config(home)?.port);
-            let command = if arg(0)? == "cloudflare" { cloudflare } else { tailscale };
-            ensure!(copy_to_clipboard(&command), NO_CLIPBOARD);
-            "Copied the command. Run it in a terminal on this computer.".into()
-        }
         "set-address" => {
             let raw = args.join("");
             let raw = raw.trim();
@@ -146,7 +141,15 @@ async fn act(home: &Path, head: &str, args: &[String]) -> anyhow::Result<String>
             set_public(home, Some(clean.to_string()))?;
             "Saved the public address. Press Connect again on each online bot.".into()
         }
+        "fixed-on" => fixed::turn_on(home)?,
+        "get-tailscale" => match connect::open(fixed::SITE) {
+            true => {
+                "Gray opened Tailscale's download page. Sign in to Tailscale on this computer, then come back.".into()
+            }
+            false => format!("Get Tailscale from {}", fixed::SITE),
+        },
         "clear-address" => {
+            fixed::turn_off(home)?;
             set_public(home, None)?;
             "Closed the public address. Online bots cannot reach Gray until you connect one again.".into()
         }
@@ -409,6 +412,10 @@ fn render_main(home: &Path) -> anyhow::Result<Value> {
         if online {
             rows.insert(0, public_row(&cfg, known));
         }
+        if online && cfg.own_address().is_none() && cfg.tailscale_url.is_none() && (!known || cfg.tunnel_url.is_some())
+        {
+            rows.insert(0, fixed_row());
+        }
         sections.push(json!({
             "id": "settings",
             "title": "Connection settings",
@@ -459,7 +466,7 @@ fn offer_row(cfg: &BotsConfig, p: &Preset, found: &Found) -> Value {
         Place::Computer if found.installed => "Found on this computer",
         Place::Computer if p.program.is_none() => "Runs on this computer",
         Place::Computer => "Not found on this computer",
-        Place::Online if blocked => "Online, needs cloudflared or your own public address",
+        Place::Online if blocked => "Online, needs a public address",
         Place::Online => "Online",
     };
     let action = if p.id == OTHER {
@@ -493,7 +500,7 @@ fn connect_button(label: &str, name: &str, title: &str, primary: bool) -> Value 
 }
 
 fn public_row(cfg: &BotsConfig, known: bool) -> Value {
-    let set = |label: &str| set_address(label, !known);
+    let set = |label: &str| set_address(label, false);
     if cfg.public_url.as_deref().is_some_and(|u| !u.trim().is_empty()) {
         return json!({
             "id": "public",
@@ -503,6 +510,17 @@ fn public_row(cfg: &BotsConfig, known: bool) -> Value {
                 {"label": "Copy address", "argv": ["bots", "page", "copy-public"]},
                 set("Change"),
                 {"label": "Remove", "confirm": "Remove the address?", "argv": ["bots", "page", "clear-address"]},
+            ],
+        });
+    }
+    if let Some(url) = &cfg.tailscale_url {
+        return json!({
+            "id": "public",
+            "title": "Fixed address",
+            "detail": format!("On, through Tailscale. {url} stays the same after a restart."),
+            "actions": [
+                {"label": "Copy address", "argv": ["bots", "page", "copy-public"]},
+                {"label": "Turn off", "confirm": "Cut off online bots?", "argv": ["bots", "page", "clear-address"]},
             ],
         });
     }
@@ -526,34 +544,31 @@ fn public_row(cfg: &BotsConfig, known: bool) -> Value {
             "actions": [set("Use my own")],
         });
     }
-    let (tailscale, cloudflare) = tunnel_commands(cfg.port);
-    let mut actions = vec![
-        json!({"label": "Copy Tailscale command", "argv": ["bots", "page", "copy-command", "tailscale"]}),
-        json!({"label": "Copy Cloudflare command", "argv": ["bots", "page", "copy-command", "cloudflare"]}),
-    ];
-    let (detail, text) = if known {
-        actions.truncate(1);
-        actions.push(set("Use another"));
-        (
-            "Gray will use this computer's Tailscale address.",
-            format!("Run this command once in a terminal, so that online bots can get through:\n\n`{tailscale}`"),
-        )
-    } else {
-        actions.push(set("Set address"));
-        (
-            "Not set, so online bots cannot reach Gray yet.",
-            format!(
-                "Online bots need a web address that leads to this computer. Gray opens one by itself when Cloudflare's cloudflared is installed. To use your own instead:\n\n1. Run one of these in a terminal. The first needs Tailscale, the second needs Cloudflare's cloudflared.\n   - `{tailscale}`\n   - `{cloudflare}`\n2. Copy the https:// address it prints.\n3. Press Set address and paste it."
-            ),
-        )
+    let detail = match known {
+        true => "Gray uses the Tailscale address that is open on this computer.",
+        false => "Not set, so online bots cannot reach Gray yet. Turn on a fixed address, or set one of your own.",
     };
     json!({
         "id": "public",
         "title": "Public address",
         "detail": detail,
         "tone": if known { "" } else { "warn" },
-        "text": text,
-        "actions": actions,
+        "actions": [set_address(if known { "Use another" } else { "Set my own" }, false)],
+    })
+}
+
+fn fixed_row() -> Value {
+    let action = match fixed::installed() {
+        true => {
+            json!({"label": "Turn on", "primary": true, "confirm": "Open a public address to Gray?", "argv": ["bots", "page", "fixed-on"]})
+        }
+        false => json!({"label": "Get Tailscale", "argv": ["bots", "page", "get-tailscale"]}),
+    };
+    json!({
+        "id": "fixed",
+        "title": "Fixed address",
+        "detail": "Off. With Tailscale, the address stays the same after a restart, so online bots stay connected. Tailscale is free for personal use and needs an account.",
+        "actions": [action],
     })
 }
 
@@ -938,6 +953,9 @@ fn state(cfg: &BotsConfig, bot: &BotRecord, preset: Option<&Preset>, queue: &[Bo
                 ),
                 false,
             ),
+            false if preset.is_some_and(|p| p.place == Place::Online && !p.message.is_empty()) => {
+                ("Not connected yet. Press Connect to begin.".into(), false)
+            }
             false if preset.is_some_and(|p| p.place == Place::Online && !p.paste.is_empty()) => {
                 (format!("Not connected yet. {}", preset.map_or("", |p| p.paste.as_str())), false)
             }
