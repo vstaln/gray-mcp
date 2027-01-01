@@ -9,6 +9,10 @@ use crate::bots::store::visible_text;
 
 const MARK: &str = "gray_bot";
 const MOST: u64 = 64 * 1024;
+const HUB: &str = "essentials";
+const MOVED: [&str; 12] = [
+    "memory", "search", "comms", "recall", "connect", "git", "git-flow", "context", "session", "prompt", "tasks", "mcp",
+];
 const KEYS: [&str; 8] = [MARK, "name", "about", "job", "look", "when", "needs", "by"];
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -51,6 +55,16 @@ impl Pack {
         let needs = said.get("needs").and_then(Value::as_array).cloned().unwrap_or_default();
         let needs: Option<Vec<String>> = needs.iter().map(|n| n.as_str().map(str::to_string)).collect();
         let needs = needs.filter(|n| n.len() <= 8 && n.iter().all(|n| plugin(n)));
+        let needs = needs.map(|all| {
+            let mut now: Vec<String> = Vec::new();
+            for need in all {
+                let need = if MOVED.contains(&need.as_str()) { HUB.into() } else { need };
+                if !now.contains(&need) {
+                    now.push(need);
+                }
+            }
+            now
+        });
         let look = said.get("look").and_then(Value::as_object).cloned().unwrap_or_default();
         let pack = Self {
             name: line(said, "name", 40)?,
