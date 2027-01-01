@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, ensure};
 
+use crate::bots::a2a;
 use crate::bots::presets::{self, Place, Preset};
 use crate::bots::service;
 use crate::bots::setup::detect_tailscale_host;
@@ -33,7 +34,7 @@ fn on_path(program: &str) -> Option<PathBuf> {
     std::env::split_paths(&std::env::var_os("PATH")?).map(|d| d.join(program)).find(|p| p.is_file())
 }
 
-pub fn connect(home: &Path, raw_name: &str) -> anyhow::Result<String> {
+pub async fn connect(home: &Path, raw_name: &str) -> anyhow::Result<String> {
     let deadline = Instant::now() + TIME_LIMIT;
     let name = validate_bot_name(raw_name)?;
     let cfg = load_config(home)?;
@@ -44,9 +45,7 @@ pub fn connect(home: &Path, raw_name: &str) -> anyhow::Result<String> {
     }
     .ok_or_else(|| anyhow!("No setup steps were found for this bot."))?;
     let title = if preset.id == presets::OTHER { name.clone() } else { preset.name.clone() };
-    let connected = existing.is_some_and(|b| {
-        !moved(&cfg, b) && (b.last_seen_at.is_some() || b.oauth_tokens.iter().any(|t| t.expires_at > now_secs()))
-    });
+    let connected = existing.is_some_and(|b| !moved(&cfg, b) && b.met());
 
     let mut token = None;
     if existing.is_none() {
@@ -56,12 +55,15 @@ pub fn connect(home: &Path, raw_name: &str) -> anyhow::Result<String> {
         service::start(home)?;
     }
     if connected {
-        let unwoken = load_config(home)?.bots.get(&name).is_some_and(|b| b.webhook_url.is_none());
+        let unwoken = load_config(home)?
+            .bots
+            .get(&name)
+            .is_some_and(|b| if preset.a2a.is_some() { b.a2a_url.is_none() } else { b.webhook_url.is_none() });
         if preset.connect_wake.is_empty() || !unwoken {
             return Ok(format!("{title} is already connected."));
         }
         return Ok(if set_up_wake(home, &preset, &name, "", deadline)? {
-            format!("{title} was already connected, and Gray can now wake it.")
+            format!("{title} was already connected, and Gray can now reach it.{}", restart(home, &name, &title).await)
         } else {
             format!(
                 "{title} is already connected, but waking it still could not be set up; its setup steps say how to turn that on."
@@ -108,19 +110,33 @@ pub fn connect(home: &Path, raw_name: &str) -> anyhow::Result<String> {
         " Gray cannot wake it yet; its setup steps say how to turn that on."
     };
 
-    let seen = load_config(home)?.bots.get(&name).is_some_and(|b| b.last_seen_at.is_some());
-    Ok(if seen {
+    let asleep = restart(home, &name, &title).await;
+    if !asleep.is_empty() {
+        return Ok(format!("Gray is set up in {title}.{asleep}"));
+    }
+    Ok(if load_config(home)?.bots.get(&name).is_some_and(BotRecord::met) {
         format!("{title} is connected.{wake_note}{}", preset.after)
     } else {
         format!("Gray added itself to {title}, which will show as connected when it first calls in.{wake_note}")
     })
 }
 
+async fn restart(home: &Path, name: &str, title: &str) -> String {
+    let bot = load_config(home).ok().and_then(|mut cfg| cfg.bots.remove(name));
+    match bot {
+        Some(bot) if a2a::online(&bot).await == Some(false) => {
+            format!(" Start {title}, or restart it if it was running, so that Gray can reach it.")
+        }
+        _ => String::new(),
+    }
+}
+
 fn set_up_wake(home: &Path, preset: &Preset, name: &str, token: &str, deadline: Instant) -> anyhow::Result<bool> {
     let secret = random_hex(32)?;
     let url = format!("http://127.0.0.1:{}/mcp", load_config(home)?.port);
     let mut wake_url = String::new();
-    for argv in &preset.connect_wake {
+    for (i, argv) in preset.connect_wake.iter().enumerate() {
+        let input = preset.wake_input.get(i).map_or_else(String::new, |t| t.replace("{secret}", &secret));
         let filled: Vec<String> = argv
             .iter()
             .map(|a| {
@@ -131,12 +147,24 @@ fn set_up_wake(home: &Path, preset: &Preset, name: &str, token: &str, deadline: 
                     .replace("{wake_url}", &wake_url)
             })
             .collect();
-        let Ok(out) = run(home, &filled, "", deadline) else {
+        let Ok(out) = run(home, &filled, &input, deadline) else {
             return Ok(false);
         };
         if let Some(found) = out.lines().find_map(|l| l.trim().strip_prefix("URL:")) {
             wake_url = found.trim().to_string();
         }
+    }
+    if let Some(address) = &preset.a2a {
+        let keyed = preset.wake_input.iter().any(|t| t.contains("{secret}"));
+        update_config(home, |cfg| {
+            if let Some(bot) = cfg.bots.get_mut(name) {
+                bot.a2a_url = Some(address.clone());
+                bot.a2a_token = keyed.then_some(secret);
+                bot.webhook_url = None;
+            }
+            Ok(())
+        })?;
+        return Ok(true);
     }
     if wake_url.is_empty() {
         return Ok(false);

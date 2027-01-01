@@ -1,3 +1,4 @@
+pub mod a2a;
 pub mod asks;
 pub mod cli;
 pub mod connect;

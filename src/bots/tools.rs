@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, ensure};
 use serde_json::{Value, json};
 
+use crate::bots::a2a;
 use crate::bots::asks::{self, Ask, AskStatus};
 use crate::bots::deliver::push_reply_to_bot;
 use crate::bots::presets;
@@ -18,7 +19,7 @@ pub fn defs() -> Vec<Value> {
     vec![
         json!({
             "name": "bots_list",
-            "description": "List the outside bots connected to Gray: name, kind, whether each has connected, when it was last seen, how it is woken and how many questions are still open.",
+            "description": "List the outside bots connected to Gray: name, kind, whether each is connected and online, how Gray reaches it and how many questions are still open.",
             "parameters": {"type": "object", "properties": {}}
         }),
         json!({
@@ -28,7 +29,8 @@ pub fn defs() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "bot": {"type": "string", "description": "The bot's name from bots_list"},
-                    "message": {"type": "string", "description": "The question"},
+                    "message": {"type": "string", "description": "The question, with all it needs to know"},
+                    "follow_up": {"type": "boolean", "description": "Go on from the last question this chat asked it, instead of starting afresh"},
                     "wait_seconds": {"type": "integer", "description": "How long to wait for the answer (default 120, max 600)"}
                 },
                 "required": ["bot", "message"]
@@ -48,14 +50,14 @@ pub fn defs() -> Vec<Value> {
     ]
 }
 
-pub async fn call(name: &str, args: &Value) -> Option<Value> {
+pub async fn call(name: &str, args: &Value, session: Option<&str>) -> Option<Value> {
     if !matches!(name, "bots_list" | "bots_ask" | "bots_read") {
         return None;
     }
     let out = match crate::gray_home() {
         Ok(home) => match name {
-            "bots_list" => list(&home),
-            "bots_ask" => ask(&home, args).await,
+            "bots_list" => list(&home).await,
+            "bots_ask" => ask(&home, args, session).await,
             _ => read(&home, args),
         },
         Err(e) => Err(e),
@@ -66,7 +68,7 @@ pub async fn call(name: &str, args: &Value) -> Option<Value> {
     })
 }
 
-fn list(home: &Path) -> anyhow::Result<String> {
+async fn list(home: &Path) -> anyhow::Result<String> {
     let cfg = load_config(home)?;
     if cfg.bots.is_empty() {
         return Ok("No bots have been added. The user can add one with `gray bots add NAME`.".into());
@@ -76,21 +78,23 @@ fn list(home: &Path) -> anyhow::Result<String> {
     let now = now_secs();
     let mut out = String::new();
     for bot in cfg.bots.values() {
-        let woken = if subs.items.values().any(|s| s.bot == bot.name && s.expires_at > now) {
+        let online = a2a::online(bot).await;
+        let woken = if let Some(online) = online {
+            if online { "online, Gray talks to it directly" } else { "offline right now, so it cannot answer" }
+        } else if subs.items.values().any(|s| s.bot == bot.name && s.expires_at > now) {
             "Gray tells it about new messages"
         } else if bot.webhook_url.is_some() {
             "Gray calls its wake address"
         } else {
             "it is not woken and checks for messages itself"
         };
-        let connected = bot.last_seen_at.is_some() || bot.oauth_tokens.iter().any(|t| t.expires_at > now);
         let seen = bot.last_seen_at.map_or_else(|| "never".into(), |t| ago(t, now));
         let open = all.iter().filter(|a| a.bot == bot.name && a.status == AskStatus::Waiting).count();
         out.push_str(&format!(
             "{}: {}; connected: {}; last seen: {seen}; {woken}; open asks: {open}\n",
             bot.name,
             presets::label(home, bot),
-            if connected { "yes" } else { "no" },
+            if bot.met() { "yes" } else { "no" },
         ));
     }
     Ok(out)
@@ -105,7 +109,7 @@ fn ago(then: u64, now: u64) -> String {
     }
 }
 
-async fn ask(home: &Path, args: &Value) -> anyhow::Result<String> {
+async fn ask(home: &Path, args: &Value, session: Option<&str>) -> anyhow::Result<String> {
     let name = validate_bot_name(args.get("bot").and_then(Value::as_str).unwrap_or(""))?;
     let message = args.get("message").and_then(Value::as_str).unwrap_or("").trim();
     ensure!(!message.is_empty(), "The message is empty.");
@@ -113,25 +117,34 @@ async fn ask(home: &Path, args: &Value) -> anyhow::Result<String> {
     let wait = args.get("wait_seconds").and_then(Value::as_u64).unwrap_or(DEFAULT_WAIT).min(MAX_WAIT);
     let cfg = load_config(home)?;
     let bot = cfg.bots.get(&name).ok_or_else(|| anyhow!("There is no bot named '{name}'."))?;
-    let ask = asks::create(home, &name, message)?;
+    let follow_up = args.get("follow_up").and_then(Value::as_bool).unwrap_or(false);
+    let context = if follow_up { asks::conversation(home, &name, session) } else { None };
+    let ask = asks::create(home, &name, message, session, context)?;
     let deadline = Instant::now() + Duration::from_secs(wait);
+    let direct = bot.a2a_url.is_some();
+    if direct {
+        a2a::start(&ask)?;
+    }
     let push = format!(
         "Gray has a question for you (ask_id {}):\n\n{message}\n\nAnswer it with the bot_answer tool on the Gray server.",
         ask.id
     );
-    let notes = push_reply_to_bot(home, bot, &push).await;
+    let notes = if direct { Vec::new() } else { push_reply_to_bot(home, bot, &push).await };
     loop {
         let Some(current) = asks::load(home).into_iter().find(|a| a.id == ask.id) else {
             return Err(anyhow!("The question {} was removed before it was answered.", ask.id));
         };
         match current.status {
             AskStatus::Answered => return wrap(&current),
+            AskStatus::Failed => return Err(anyhow!("{}", failed(&current)?)),
             AskStatus::Cancelled => return Ok(format!("The question {} was cancelled.", ask.id)),
             AskStatus::Waiting if Instant::now() >= deadline => break,
             AskStatus::Waiting => tokio::time::sleep(Duration::from_millis(500)).await,
         }
     }
-    let woke = if notes.iter().any(|n| n.starts_with("delivered")) {
+    let woke = if direct {
+        "The bot is working on it."
+    } else if notes.iter().any(|n| n.starts_with("delivered")) {
         "Gray told the bot about it."
     } else if notes.is_empty() {
         "Gray cannot wake this bot, so it will see the question when it next checks."
@@ -161,14 +174,22 @@ fn read(home: &Path, args: &Value) -> anyhow::Result<String> {
             AskStatus::Waiting => "waiting",
             AskStatus::Answered => "answered",
             AskStatus::Cancelled => "cancelled",
+            AskStatus::Failed => "failed",
         };
         out.push_str(&format!("{} to {}, {state}. Question: {}\n", ask.id, ask.bot, visible_text(&ask.text)));
-        if ask.answer.is_some() {
+        if ask.status == AskStatus::Failed {
+            out.push_str(&failed(ask)?);
+        } else if ask.answer.is_some() {
             out.push_str(&wrap(ask)?);
         }
         out.push('\n');
     }
     Ok(out)
+}
+
+fn failed(ask: &Ask) -> anyhow::Result<String> {
+    let said = if ask.answer.is_some() { wrap(ask)? } else { String::new() };
+    Ok(format!("{} did not answer {}. {}\n{said}", ask.bot, ask.id, visible_text(ask.error.as_deref().unwrap_or(""))))
 }
 
 fn wrap(ask: &Ask) -> anyhow::Result<String> {

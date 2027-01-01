@@ -55,6 +55,10 @@ pub struct BotRecord {
     pub webhook_token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub webhook_secret: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub a2a_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub a2a_token: Option<String>,
     pub created_at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_seen_at: Option<u64>,
@@ -516,6 +520,8 @@ pub fn add_bot(home: &Path, raw_name: &str, kind_override: Option<&str>) -> anyh
             webhook_url: None,
             webhook_token: None,
             webhook_secret: None,
+            a2a_url: None,
+            a2a_token: None,
             created_at: now_secs(),
             last_seen_at: None,
             address: None,
@@ -525,6 +531,14 @@ pub fn add_bot(home: &Path, raw_name: &str, kind_override: Option<&str>) -> anyh
         cfg.bots.insert(name.clone(), record.clone());
         Ok(CreatedBot { record, raw_token, raw_pairing_code, raw_client_secret })
     })
+}
+
+impl BotRecord {
+    pub fn met(&self) -> bool {
+        self.a2a_url.is_some()
+            || self.last_seen_at.is_some()
+            || self.oauth_tokens.iter().any(|t| t.expires_at > now_secs())
+    }
 }
 
 pub fn rotate_bot(home: &Path, raw_name: &str) -> anyhow::Result<CreatedBot> {

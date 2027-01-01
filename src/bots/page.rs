@@ -75,7 +75,7 @@ async fn act(home: &Path, head: &str, args: &[String]) -> anyhow::Result<String>
             if head == "connect-now" && load_config(home)?.bots.contains_key(name) {
                 forget_seen(home, name)?;
             }
-            match connect::connect(home, name) {
+            match connect::connect(home, name).await {
                 Ok(said) => said,
                 Err(e) => {
                     save_ui_note(home, &sentence(home, &e));
@@ -293,6 +293,12 @@ async fn send(home: &Path, name: &str, text: &str) -> anyhow::Result<String> {
     let cfg = load_config(home)?;
     let bot = bot_named(&cfg, name)?;
     let title = &bot.display_name;
+    if bot.a2a_url.is_some() {
+        return Ok(match tokio::time::timeout(SEND_WAIT, send_outbound_message(home, name, text)).await {
+            Ok(answer) => answer.map(|_| format!("{title} answered."))?,
+            Err(_) => format!("{title} is working on it. Its answer will appear here."),
+        });
+    }
     let wakes = bot.webhook_url.is_some() || subscribed(home, bot);
     let later = format!("{title} will see it the next time it checks.");
     let Ok(done) = tokio::time::timeout(SEND_WAIT, send_outbound_message(home, name, text)).await else {
@@ -331,7 +337,7 @@ fn render_main(home: &Path) -> anyhow::Result<Value> {
             let automatic = ready.is_some_and(|p| connect::found(home, p).automatic);
             let far = ready.is_some_and(|p| p.place == Place::Online);
             let moved = connect::moved(&cfg, bot);
-            let actions = match (met(bot) && !moved, automatic) {
+            let actions = match (bot.met() && !moved, automatic) {
                 (false, _) if far => json!([
                     online_button(&cfg, if moved { "Connect again" } else if bot.asked_at.is_none() { "Connect" } else { "Copy address again" }, &bot.name, moved || bot.asked_at.is_none()),
                     {"label": "Details", "page": show},
@@ -564,7 +570,7 @@ fn render_bot(home: &Path, raw_name: &str) -> anyhow::Result<Value> {
     let waiting = waiting_rows(home, &cfg, &queue, Some(&bot.name))?;
     sections.push(json!({"id": "waiting", "title": "Waiting for you", "rows": waiting}));
     let connect = connect_section(home, &cfg, bot, &preset, running);
-    if !met(bot) {
+    if !bot.met() {
         sections.push(connect.clone());
     }
     sections.push(reach_section(home, bot, &preset));
@@ -587,12 +593,12 @@ fn render_bot(home: &Path, raw_name: &str) -> anyhow::Result<Value> {
         .map(|r| past_row(home, r, now))
         .collect();
     sections.push(json!({"id": "past", "title": format!("Messages from {title}"), "rows": past}));
-    if met(bot) {
+    if bot.met() {
         sections.push(connect);
     }
 
     let mut actions = vec![
-        json!({"label": "Open chat", "primary": running && met(bot), "session": bot.session_id}),
+        json!({"label": "Open chat", "primary": running && bot.met(), "session": bot.session_id}),
         json!({"label": "Send a message", "edit": "", "hint": format!("Your message to {title}"), "save": "Send", "argv": ["bots", "page", "send", bot.name]}),
         json!({"label": "Remove", "confirm": "Remove it and end its access?", "argv": ["bots", "page", "remove", bot.name]}),
     ];
@@ -614,7 +620,7 @@ fn connect_section(home: &Path, cfg: &BotsConfig, bot: &BotRecord, preset: &Pres
     let blocked = needs_address(cfg, preset);
     let (token, code) = (preset.steps.contains("{token}"), preset.steps.contains("{code}"));
     if preset.place == Place::Online && !blocked {
-        let again = met(bot) && !connect::moved(cfg, bot);
+        let again = bot.met() && !connect::moved(cfg, bot);
         let mut actions = Vec::new();
         if again {
             actions.push(json!({"label": "Disconnect", "confirm": "End its access until you connect it again?", "argv": ["bots", "page", "disconnect", bot.name]}));
@@ -661,12 +667,17 @@ fn connect_section(home: &Path, cfg: &BotsConfig, bot: &BotRecord, preset: &Pres
     let mut actions = Vec::new();
     let automatic = !blocked && connect::found(home, preset).automatic;
     if automatic {
-        actions.push(connect_button(if met(bot) { "Connect again" } else { "Try again" }, &bot.name, title, !met(bot)));
+        actions.push(connect_button(
+            if bot.met() { "Connect again" } else { "Try again" },
+            &bot.name,
+            title,
+            !bot.met(),
+        ));
     }
     if blocked {
         actions.push(set_address("Set public address", true));
     } else {
-        let mut copy = json!({"label": "Copy new steps", "primary": !met(bot) && !automatic, "argv": ["bots", "page", "copy-steps", bot.name]});
+        let mut copy = json!({"label": "Copy new steps", "primary": !bot.met() && !automatic, "argv": ["bots", "page", "copy-steps", bot.name]});
         if token {
             copy["confirm"] = json!("The old token will stop working. Copy?");
         }
@@ -675,7 +686,7 @@ fn connect_section(home: &Path, cfg: &BotsConfig, bot: &BotRecord, preset: &Pres
             actions.push(json!({"label": "Copy only a pairing code", "argv": ["bots", "page", "copy-code", bot.name]}));
         }
     }
-    if met(bot) {
+    if bot.met() {
         actions.push(json!({"label": "Disconnect", "confirm": "End its access until you connect it again?", "argv": ["bots", "page", "disconnect", bot.name]}));
     }
     json!({
@@ -694,6 +705,9 @@ fn reach_section(home: &Path, bot: &BotRecord, preset: &Preset) -> Value {
     let checks = format!("{title} sees Gray's messages when it next checks for them.");
     let name = &bot.name;
     let mut actions = Vec::new();
+    if bot.a2a_url.is_some() {
+        return json!({"id": "reach", "title": format!("How Gray reaches {title}"), "text": "Gray talks to it directly and gets its answers back.", "actions": []});
+    }
     let mut text = if bot.webhook_url.is_some() {
         format!("Gray wakes {title} as soon as there is a message for it.")
     } else if subscribed(home, bot) {
@@ -709,7 +723,7 @@ fn reach_section(home: &Path, bot: &BotRecord, preset: &Preset) -> Value {
         }
     };
     if preset.wake == Wake::Webhook && !preset.wake_steps.is_empty() {
-        let by_command = preset.wake_steps.contains("gray bots webhook");
+        let by_command = preset.wake_steps.contains("`gray bots ");
         if bot.webhook_url.is_none() {
             let mut steps: Vec<String> =
                 preset.wake_steps.lines().map(|line| line.replace("{name}", &bot.name)).collect();
@@ -718,7 +732,7 @@ fn reach_section(home: &Path, bot: &BotRecord, preset: &Preset) -> Value {
             }
             let steps = if steps.len() == 1 { steps.remove(0) } else { listed(&steps) };
             text = format!("{text}\n\n{steps}");
-            if met(bot) && !preset.connect_wake.is_empty() {
+            if bot.met() && !preset.connect_wake.is_empty() {
                 actions.push(json!({
                     "label": "Let Gray wake it",
                     "confirm": format!("Change {title}'s settings?"),
@@ -828,7 +842,7 @@ fn state(cfg: &BotsConfig, bot: &BotRecord, preset: Option<&Preset>, queue: &[Bo
     if own().any(|r| r.status == RequestStatus::Pending) {
         return ("Waiting for your approval".into(), true);
     }
-    if !met(bot) {
+    if !bot.met() {
         return match preset.is_some_and(|p| needs_address(cfg, p)) {
             true => ("Not connected yet. It needs a public address first.".into(), true),
             false if preset.is_some_and(|p| p.place == Place::Online && !p.paste.is_empty()) => {
@@ -859,6 +873,7 @@ fn ask_row(ask: &Ask, now: u64) -> Value {
         AskStatus::Waiting => format!("Asked {}, no answer yet", ago(ask.created_at, now)),
         AskStatus::Answered => format!("Answered {}", ago(ask.updated_at, now)),
         AskStatus::Cancelled => format!("Cancelled {}", ago(ask.updated_at, now)),
+        AskStatus::Failed => visible_text(ask.error.as_deref().unwrap_or("No answer")),
     };
     let title = short(&ask.text, 200);
     let mut text = Vec::new();
@@ -889,10 +904,6 @@ fn past_row(home: &Path, r: &BotRequest, now: u64) -> Value {
         "detail": detail,
         "tone": if r.status == RequestStatus::Failed { "warn" } else { "" },
     })
-}
-
-fn met(bot: &BotRecord) -> bool {
-    bot.last_seen_at.is_some() || bot.oauth_tokens.iter().any(|t| t.expires_at > now_secs())
 }
 
 fn subscribed(home: &Path, bot: &BotRecord) -> bool {
@@ -930,7 +941,12 @@ fn edit_bot(home: &Path, name: &str, change: impl FnOnce(&mut BotRecord)) -> any
 }
 
 fn forget_seen(home: &Path, name: &str) -> anyhow::Result<()> {
-    edit_bot(home, name, |bot| bot.last_seen_at = None).map(drop)
+    edit_bot(home, name, |bot| {
+        bot.last_seen_at = None;
+        bot.a2a_url = None;
+        bot.a2a_token = None;
+    })
+    .map(drop)
 }
 
 fn named(raw: &str) -> String {
