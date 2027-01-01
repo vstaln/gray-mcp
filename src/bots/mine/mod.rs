@@ -3,6 +3,7 @@ mod draw;
 pub mod keep;
 pub mod look;
 mod news;
+pub mod pack;
 pub mod paint;
 pub mod shape;
 pub mod thread;

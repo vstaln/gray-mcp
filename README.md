@@ -212,6 +212,27 @@ closed, as long as the gateway runs (`gray gateway install`). It stops for the d
 thread. Write what you want next to **Ask AI** to have it designed for you. The tools
 behind this are `bot_list`, `bot_guide`, `bot_make` and `bot_change`.
 
+#### Share a bot
+
+Press **Share as a file** on a bot's page, or run `gray bots share NAME`. That saves a small
+`.bot.json` file with the bot's name, look, job, when it works and the plugins it needs. It never
+holds chats, memory or keys, and a job with something that looks like a key, an email address or a
+folder on your computer is not saved.
+
+To add one, ask Gray to, or run `gray bots take FILE`. You see its whole job first. It works only when
+asked until you press **Turn on**. A file with anything else in it is turned down.
+
+| Key | What it is |
+| --- | --- |
+| `gray_bot` | `1`, the version of this format |
+| `name` | up to 40 letters |
+| `job` | its instructions, up to 400 letters |
+| `about` | what it does, in one line, optional |
+| `look` | how it is drawn, optional |
+| `when` | when it wants to work by itself, like `daily 9am`, optional and off at first |
+| `needs` | names of the plugins it can't work without, optional |
+| `by` | who made it, optional |
+
 Your bots are in `~/.gray/mybots`, one folder each, and a bot you remove is kept in
 `~/.gray/mybots/.removed`. Bots from the older `mybots` plugin show up here by
 themselves. The page then offers to remove that plugin, which leaves the bots alone.
