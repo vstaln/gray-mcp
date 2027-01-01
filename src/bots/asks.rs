@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::bots::a2a::{Reply, YOU};
 use crate::bots::own;
 use crate::bots::store::{bots_dir, lock, now_secs, random_token, write_private};
+use crate::bots::trial::TEST;
 
 pub const MAX_ANSWER_BYTES: usize = 32 * 1024;
 const MAX_ASKS: usize = 200;
@@ -136,6 +137,13 @@ pub fn cancel(home: &Path, id: &str) -> anyhow::Result<Ask> {
         ask.status = AskStatus::Cancelled;
         ask.updated_at = now_secs();
         Ok(ask.clone())
+    })
+}
+
+pub fn forget_test(home: &Path, bot: &str) -> anyhow::Result<()> {
+    update(home, |asks| {
+        asks.retain(|a| a.bot != bot || a.by.as_deref() != Some(TEST));
+        Ok(())
     })
 }
 

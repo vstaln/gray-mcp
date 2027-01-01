@@ -11,13 +11,15 @@ use crate::bots::service;
 use crate::bots::setup::detect_tailscale_host;
 use crate::bots::store::{
     BotRecord, BotsConfig, add_bot, bots_dir, load_config, now_secs, random_hex, rotate_bot, update_config,
-    validate_bot_name, write_private,
+    update_subscriptions, validate_bot_name, write_private,
 };
+use crate::bots::trial;
 use crate::bots::tunnel;
 
 const TIME_LIMIT: Duration = Duration::from_secs(90);
 const ADDRESS_LIMIT: Duration = Duration::from_secs(45);
 const FUNNEL_LIMIT: Duration = Duration::from_secs(10);
+const RELOAD_LIMIT: Duration = Duration::from_secs(8);
 const STEP_LIMIT: Duration = Duration::from_secs(30);
 
 pub struct Found {
@@ -75,6 +77,10 @@ pub async fn connect(home: &Path, raw_name: &str) -> anyhow::Result<String> {
         return online(home, &preset, &name, &title);
     }
     let found = found(home, &preset);
+    if !found.automatic && !preset.message.is_empty() {
+        let url = format!("http://127.0.0.1:{}/mcp", cfg.port);
+        return hand_over(home, &preset, &name, &title, &url, None);
+    }
     if !found.automatic {
         return Ok(format!(
             "Gray cannot connect {title} by itself, so follow the steps that `gray bots setup {name}` shows."
@@ -115,20 +121,24 @@ pub async fn connect(home: &Path, raw_name: &str) -> anyhow::Result<String> {
         return Ok(format!("Gray is set up in {title}.{asleep}"));
     }
     Ok(if load_config(home)?.bots.get(&name).is_some_and(BotRecord::met) {
-        format!("{title} is connected.{wake_note}{}", preset.after)
+        let testing = trial::start(home, &name).await.unwrap_or(false);
+        let testing = if testing { " Gray is testing both ways now." } else { "" };
+        format!("{title} is connected.{testing}{wake_note}{}", preset.after)
     } else {
         format!("Gray added itself to {title}, which will show as connected when it first calls in.{wake_note}")
     })
 }
 
 async fn restart(home: &Path, name: &str, title: &str) -> String {
-    let bot = load_config(home).ok().and_then(|mut cfg| cfg.bots.remove(name));
-    match bot {
-        Some(bot) if a2a::online(&bot).await == Some(false) => {
-            format!(" Start {title}, or restart it if it was running, so that Gray can reach it.")
+    let Some(bot) = load_config(home).ok().and_then(|mut cfg| cfg.bots.remove(name)) else { return String::new() };
+    let until = Instant::now() + RELOAD_LIMIT;
+    while a2a::online(&bot).await == Some(false) {
+        if Instant::now() >= until {
+            return format!(" Start {title}, or restart it if it was running, so that Gray can reach it.");
         }
-        _ => String::new(),
+        tokio::time::sleep(Duration::from_millis(500)).await;
     }
+    String::new()
 }
 
 fn set_up_wake(home: &Path, preset: &Preset, name: &str, token: &str, deadline: Instant) -> anyhow::Result<bool> {
@@ -275,25 +285,96 @@ fn open_address(home: &Path) -> anyhow::Result<String> {
 
 fn online(home: &Path, preset: &Preset, name: &str, title: &str) -> anyhow::Result<String> {
     let base = open_address(home)?;
+    hand_over(home, preset, name, title, &format!("{base}/mcp"), Some(base.clone()))
+}
+
+fn hand_over(
+    home: &Path,
+    preset: &Preset,
+    name: &str,
+    title: &str,
+    url: &str,
+    address: Option<String>,
+) -> anyhow::Result<String> {
     update_config(home, |cfg| {
         if let Some(bot) = cfg.bots.get_mut(name) {
-            bot.address = Some(base.clone());
+            bot.address = address;
             bot.asked_at = Some(now_secs());
+            bot.off = false;
             bot.last_seen_at = None;
             bot.oauth_tokens.clear();
         }
         Ok(())
     })?;
-    let url = format!("{base}/mcp");
-    let copied = copy(&url);
-    let opened = preset.open.as_deref().filter(|u| u.starts_with("https://")).is_some_and(open);
-    let first = match (copied, opened) {
-        (true, true) => format!("Gray copied its address and opened {title}."),
-        (true, false) => format!("Gray copied its address. Open {title}."),
-        (false, true) => format!("Gray opened {title}. Its address is {url}"),
-        (false, false) => format!("Open {title}. Gray's address is {url}"),
+    trial::prepare(home, name)?;
+    let message = preset.message.replace("{url}", url);
+    let by_message = !message.is_empty();
+    let text = if by_message { message.as_str() } else { url };
+    let copied = copy(text);
+    let coded = |s: &str| url::form_urlencoded::byte_serialize(s.as_bytes()).collect::<String>().replace('+', "%20");
+    let filled =
+        preset.open_ready.as_ref().map(|u| u.replace("{message}", &coded(&message)).replace("{url}", &coded(url)));
+    let site = |u: &str| u.starts_with("https://") || u.starts_with("grokbot://");
+    let ready = filled.as_deref().filter(|u| site(u)).is_some_and(open);
+    let opened = ready || preset.open.as_deref().filter(|u| site(u)).is_some_and(open);
+    let what = if by_message { "a setup message" } else { "its address" };
+    let mut said = match (ready, opened, copied) {
+        (true, _, _) if by_message => {
+            format!(
+                "Gray opened {title} with the setup message typed. Press Send there. If it did not open or the box is empty, paste the message, which is copied too."
+            )
+        }
+        (true, _, _) => format!("Gray opened {title} with its address filled in. {}", preset.paste),
+        (_, true, true) if by_message => {
+            format!("Gray copied {what} and opened {title}. Paste it in a chat and send it.")
+        }
+        (_, _, true) if by_message => format!("Gray copied {what}. Paste it in a chat with {title} and send it."),
+        (_, true, true) => format!("Gray copied {what} and opened {title}. {}", preset.paste),
+        (_, _, true) => format!("Gray copied {what}. Open {title}. {}", preset.paste),
+        _ if by_message => {
+            return Ok(format!(
+                "Send this to {title}. When it asks to sign in, press Allow on Gray's Bots page.\n\n{message}"
+            ));
+        }
+        _ => format!("Open {title}. Gray's address is {url} {}", preset.paste),
     };
-    Ok(format!("{first} {} Then press Allow on Gray's Bots page.", preset.paste).replace("  ", " "))
+    said.push_str(" When it asks to sign in, press Allow on Gray's Bots page.");
+    Ok(said.replace("  ", " "))
+}
+
+pub fn turn_off(home: &Path, raw_name: &str) -> anyhow::Result<String> {
+    let bot = rotate_bot(home, raw_name)?.record;
+    let name = &bot.name;
+    update_config(home, |cfg| {
+        if let Some(bot) = cfg.bots.get_mut(name) {
+            bot.last_seen_at = None;
+            bot.a2a_url = None;
+            bot.a2a_token = None;
+            bot.webhook_url = None;
+            bot.webhook_token = None;
+            bot.webhook_secret = None;
+            bot.asked_at = None;
+            bot.tested_at = None;
+            bot.off = true;
+        }
+        Ok(())
+    })?;
+    update_subscriptions(home, |subs| {
+        subs.items.retain(|_, s| s.bot != *name);
+        Ok(())
+    })?;
+    let preset = presets::of(home, &bot).filter(|p| p.place == Place::Computer && !p.turn_off.is_empty());
+    let deadline = Instant::now() + STEP_LIMIT;
+    let cleaned = preset.is_some_and(|p| {
+        let input = |i: usize| p.turn_off_input.get(i).map_or("", String::as_str);
+        p.turn_off.iter().enumerate().fold(true, |ok, (i, argv)| run(home, argv, input(i), deadline).is_ok() && ok)
+    });
+    let title = &bot.display_name;
+    let rest = match cleaned {
+        true => format!("Gray is also gone from {title}'s settings."),
+        false => format!("{title} may still list Gray in its own settings, where you can remove it."),
+    };
+    Ok(format!("{title} is turned off. Neither can reach the other. {rest}"))
 }
 
 fn copy(text: &str) -> bool {

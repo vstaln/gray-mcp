@@ -209,13 +209,36 @@ is merged over the built-in one by `id`:
 `place` is `computer` or `online` and `wake` is `events`, `webhook` or
 `checks`. The steps may use `{url}`, `{token}`, `{code}` and `{name}`.
 
-**One click.** `gray bots connect NAME` adds the bot, starts the server and,
-for Hermes and OpenClaw, runs the bot's own setup commands. For an online bot
-it copies Gray's public address and opens the bot's website. A preset may add
-`program`, `before`, `connect` (lists of arguments, never a shell), `input`
-(what each `connect` command reads), `connect_wake`, `wake_input`, `a2a` (its usual address), `calls_in`, `open`,
-`hosts` (other sites the bot signs in from), `paste` (where the address goes)
-and `copy` (a line to copy in place of the steps), using `{url}`, `{token}`, `{name}`, `{secret}` and `{wake_url}`.
+**One message.** `gray bots connect NAME`, or Connect on the Bots page, adds the
+bot and starts the server. Then it depends on the bot:
+
+- Hermes and OpenClaw: Gray runs their own setup commands.
+- Grok Bot: Gray opens it with a setup message typed, and you press Send.
+- Meta Muse and any other bot on this computer: Gray copies the message, and you
+  send it in a chat with the bot.
+- Claude: Gray opens its connector form filled in. For ChatGPT and Manus, Gray
+  copies its address and opens the site.
+
+The message asks the bot to add Gray and sign in. Press Allow on the Bots page if
+both show the same number. No token is involved.
+
+**Testing and turning off.** `gray bots test NAME` says whether the bot reaches
+Gray and whether Gray gets an answer back. A new connection starts with this test.
+For a bot that Gray cannot wake, it gives you a line to send to the bot. `gray bots
+off NAME` stops both ways, cancels the bot's access and takes Gray out of the
+settings of Hermes or OpenClaw.
+
+![A bot asks to connect](assets/bot-wants-to-connect.png)
+
+![Both ways tested](assets/both-ways-work.png)
+
+A preset may add `program`, `before`, `connect` (lists of arguments, never a shell),
+`input` (what each `connect` command reads), `connect_wake`, `wake_input`, `turn_off`,
+`turn_off_input`, `a2a` (its usual address), `calls_in`, `message` (the setup message),
+`open`, `open_ready` (an address that fills in `{message}` or `{url}`), `hosts` (other
+sites the bot signs in from), `paste` (where the address goes) and `copy` (a line to
+copy in place of the steps), using `{url}`, `{token}`, `{name}`, `{secret}` and
+`{wake_url}`.
 
 **Asking.** In a session, Gray has `bots_list`, `bots_ask` and `bots_read`.
 The bot answers with `bot_answer`, and only for questions asked of it.
@@ -245,8 +268,9 @@ ask 20 times a day. `gray bots limit N` changes that.
 
 **For a page of your own.** `gray bots list --json` gives each outside bot with
 `name`, `title`, `lives_in`, `logo`, `status` (`online`, `offline`, `connected`
-for a bot Gray cannot look at, or `not_connected`), `needs_you`, `working` and its
-`last` message. `gray bots list NAME --json` adds `chat`, oldest first. A message
+for a bot Gray cannot look at, or `not_connected`), `needs_you`, `working`, its
+`last` message and its last `test` (`state` is `both`, `to_bot`, `to_gray`, `none` or
+`testing`, and `text` says it in words). `gray bots list NAME --json` adds `chat`, oldest first. A message
 has `id`, `from`, `to`, `at`, `text`, `answer`, `answered_at`, `error` and a
 `state`: `working`, `done`, `failed`, `denied` or `needs_you`, which waits for
 `gray bots approve ID` or `deny ID`. `gray bots send NAME TEXT` shows up as

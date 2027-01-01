@@ -1,5 +1,6 @@
 use std::io::{IsTerminal, Write};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail, ensure};
 use clap::Subcommand;
@@ -22,6 +23,10 @@ use crate::bots::store::{
     new_pairing_code, now_secs, remove_bot, rotate_bot, update_config, update_oauth, update_queue, validate_bot_name,
     visible_text,
 };
+
+use crate::bots::trial;
+
+const TEST_WAIT: Duration = Duration::from_secs(180);
 
 #[derive(Subcommand, Debug)]
 pub enum BotsCmd {
@@ -102,6 +107,16 @@ pub enum BotsCmd {
     #[command(about = "Connect a bot in one step")]
     Connect {
         #[arg(help = "The bot's name, for example hermes")]
+        name: String,
+    },
+    #[command(about = "Test whether Gray and a bot reach each other")]
+    Test {
+        #[arg(help = "The bot's name")]
+        name: String,
+    },
+    #[command(about = "Turn a bot off, so that it and Gray cannot reach each other")]
+    Off {
+        #[arg(help = "The bot's name")]
         name: String,
     },
     #[command(about = "Start the bot server and keep it running")]
@@ -319,6 +334,8 @@ pub async fn run(cmd: BotsCmd) -> anyhow::Result<()> {
         }
         BotsCmd::Deliver { id } => a2a::deliver(&home, &id).await?,
         BotsCmd::Connect { name } => println!("{}", connect::connect(&home, &name).await?),
+        BotsCmd::Test { name } => test(&home, &name).await?,
+        BotsCmd::Off { name } => println!("{}", connect::turn_off(&home, &name)?),
         BotsCmd::Start => println!("{}", service::start(&home)?),
         BotsCmd::Stop => println!("{}", service::stop(&home)?),
         BotsCmd::Serve { port, public_url } => {
@@ -632,6 +649,23 @@ async fn talk(home: &Path, name: &str, text: &str) -> anyhow::Result<String> {
                 bail!("{}", format!("{why} {said}").trim_end())
             }
         }
+    }
+}
+
+async fn test(home: &Path, raw_name: &str) -> anyhow::Result<()> {
+    let name = validate_bot_name(raw_name)?;
+    if !trial::start(home, &name).await? {
+        println!("Send this to the bot within {} minutes:\n\n{}\n", TEST_WAIT.as_secs() / 60, trial::ASK_IT);
+    }
+    let until = Instant::now() + TEST_WAIT;
+    loop {
+        let found = load_config(home)?.bots.get(&name).and_then(|bot| trial::outcome(home, bot));
+        let found = found.ok_or_else(|| anyhow!("the test was called off"))?;
+        if found.state != "testing" || Instant::now() >= until {
+            println!("{}", found.text);
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
     }
 }
 
