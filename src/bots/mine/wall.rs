@@ -193,6 +193,10 @@ fn listen(home: &Path, shared: &Shared) {
                     Err(_) => found.today.remove(&bot.id),
                 };
             }
+            let today = shared.get().today.clone();
+            if let Err(e) = keep::save_today(home, &today) {
+                log::warn!("today's runs were not kept: {e}");
+            }
         }
         shared.rest();
     }
@@ -273,6 +277,7 @@ pub struct Wall {
     hits: Vec<([f64; 4], Act)>,
     pub out: Vec<String>,
     pub wide: f64,
+    full: f64,
     pub tall: f64,
     pub dark: bool,
     pub now: f64,
@@ -322,6 +327,7 @@ impl Wall {
             hits: Vec::new(),
             out: Vec::new(),
             wide: 0.,
+            full: 0.,
             tall: 0.,
             dark: false,
             now: 0.,
@@ -864,6 +870,17 @@ impl Wall {
         self.out.clear();
         self.hits.clear();
         self.chat = ask["chat"].as_str().map(str::to_string);
+        let mut to = String::new();
+        if let Some(open) = self.open.take() {
+            let beside = if self.chat.is_some() { self.wide } else { self.panel() };
+            to = format!(r#""open":{},"beside":{beside},"#, json!(open));
+            (self.wide, self.chat) = match open.is_empty() {
+                true => (if self.full > 0. { self.full } else { self.wide }, None),
+                false => (beside, Some(open)),
+            };
+        } else if self.chat.is_none() {
+            self.full = self.wide;
+        }
         let here = self.bots.iter().find(|b| self.chat.as_ref().is_some_and(|c| *c == b.session)).cloned();
         if let Some(here) = here.as_ref().filter(|_| self.view == View::Wall) {
             self.on = Some(here.id.clone());
@@ -886,11 +903,6 @@ impl Wall {
             () if self.now - self.touched < 20. || self.view == View::Talk => 1.,
             () => 0.25,
         };
-        let mut to = String::new();
-        if let Some(open) = self.open.take() {
-            let beside = if self.chat.is_some() { self.wide } else { self.panel() };
-            to = format!(r#""open":{},"beside":{beside},"#, json!(open));
-        }
         if let Some(sub) = self.sub.take() {
             to += &format!(r#""page":{},"#, json!(sub));
         }
@@ -907,6 +919,7 @@ pub fn live(home: &Path) -> anyhow::Result<()> {
     keep::take_over(home);
     let (at, shared) = (home.to_path_buf(), wall.shared.clone());
     shared.get().heard = news::known(home);
+    shared.get().today = keep::known_today(home);
     if let Ok(said) = data::known(home) {
         found(home, &said, &shared);
     }
