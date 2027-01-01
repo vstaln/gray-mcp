@@ -32,6 +32,7 @@ use crate::bots::store::{
     ensure_bot_session, load_config, load_oauth, load_queue, now_secs, random_token, read_bot_transcript,
     sha256_b64url, sha256_hex, update_config, update_oauth, update_queue, update_subscriptions, visible_text,
 };
+use crate::bots::wait;
 
 pub const MAX_BODY_BYTES: usize = 64 * 1024;
 const MAX_MESSAGE_BYTES: usize = 32 * 1024;
@@ -1235,7 +1236,28 @@ async fn handle_mcp_post(
     }
     let id = id.unwrap();
 
+    let modern = match wait::offered(&st.home, &bot).then(|| wait::modern(headers, method, &params)) {
+        Some(Err((code, message, data))) => {
+            let mut error = json!({"code": code, "message": message});
+            if let Some(data) = data {
+                error["data"] = data;
+            }
+            return (StatusCode::BAD_REQUEST, Json(json!({"jsonrpc": "2.0", "id": id, "error": error})))
+                .into_response();
+        }
+        Some(Ok(modern)) => modern,
+        None => false,
+    };
+    let task = || params.get("taskId").and_then(Value::as_str).unwrap_or("");
+    let failed = |e: anyhow::Error| (-32602, e.to_string(), None);
+
     let reply = match method {
+        "server/discover" if modern => Ok(handle_discover(&bot)),
+        "tasks/get" if modern => wait::get(&st.home, &bot, task()).map_err(failed),
+        "tasks/cancel" if modern => wait::cancel(&st.home, &bot, task()).map_err(failed),
+        "tools/call" if modern && params["name"] == wait::TOOL && wait::can_wait(&params) => {
+            wait::start(&st.home, &bot.name).map_err(failed)
+        }
         "initialize" => handle_initialize(&params, &bot),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(handle_tools_list(&st.home, &bot)),
@@ -1252,6 +1274,16 @@ async fn handle_mcp_post(
         .map(str::to_string)
         .unwrap_or_else(|| bot.session_id.clone());
 
+    let unknown = modern && matches!(&reply, Err((-32601, ..)));
+    let reply = reply.map(|mut result| {
+        if modern && result.get("resultType").is_none() {
+            result["resultType"] = "complete".into();
+            if method == "tools/list" {
+                (result["ttlMs"], result["cacheScope"]) = (json!(60_000), json!("private"));
+            }
+        }
+        result
+    });
     let payload = match reply {
         Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
         Err((code, message, data)) => {
@@ -1262,7 +1294,11 @@ async fn handle_mcp_post(
             json!({"jsonrpc": "2.0", "id": id, "error": err})
         }
     };
-    let mut resp = (StatusCode::OK, Json(payload)).into_response();
+    let status = if unknown { StatusCode::NOT_FOUND } else { StatusCode::OK };
+    let mut resp = (status, Json(payload)).into_response();
+    if modern {
+        return resp;
+    }
     if let Ok(hv) = HeaderValue::from_str(&session_hdr) {
         resp.headers_mut().insert(header::HeaderName::from_static("mcp-session-id"), hv);
     }
@@ -1285,11 +1321,27 @@ fn handle_initialize(params: &Value, bot: &BotRecord) -> Result<Value, (i64, Str
             "name": "gray-bots",
             "version": env!("CARGO_PKG_VERSION"),
         },
-        "instructions": format!(
-            "Connected to Gray as '{}' in your own isolated conversation. Call gray_setup first and follow it until its state is done. Use bot_send_message to leave a message for Gray and bot_read_replies to read replies in this conversation only. When Gray asks you a question, answer it with bot_answer. Every message you send with bot_send_message waits for owner approval on the laptop. You cannot view other chats, run commands, or modify files directly.",
-            bot.display_name
-        ),
+        "instructions": instructions(bot),
     }))
+}
+
+fn instructions(bot: &BotRecord) -> String {
+    format!(
+        "Connected to Gray as '{}' in your own isolated conversation. Call gray_setup first and follow it until its state is done. Use bot_send_message to leave a message for Gray and bot_read_replies to read replies in this conversation only. When Gray asks you a question, answer it with bot_answer. Every message you send with bot_send_message waits for owner approval on the laptop. You cannot view other chats, run commands, or modify files directly.",
+        bot.display_name
+    )
+}
+
+fn handle_discover(bot: &BotRecord) -> Value {
+    json!({
+        "resultType": "complete",
+        "supportedVersions": [wait::VERSION],
+        "capabilities": {"tools": {}, "extensions": {"io.modelcontextprotocol/tasks": {}}},
+        "_meta": {"io.modelcontextprotocol/serverInfo": {"name": "gray-bots", "version": env!("CARGO_PKG_VERSION")}},
+        "instructions": instructions(bot),
+        "ttlMs": 60_000,
+        "cacheScope": "private",
+    })
 }
 
 fn handle_tools_list(home: &std::path::Path, bot: &BotRecord) -> Value {
@@ -1410,6 +1462,14 @@ fn extra_tools(home: &std::path::Path, bot: &BotRecord) -> Vec<Value> {
         tools.push(json!({
             "name": "register_wake_check",
             "description": "Get a private hook script that asks Gray once a minute whether there is something for you and wakes you when there is, together with the steps to install it. Any earlier script stops working.",
+            "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
+            "annotations": hints(false)
+        }));
+    }
+    if wait::offered(home, bot) {
+        tools.push(json!({
+            "name": wait::TOOL,
+            "description": "Wait until Gray has something for you. Call it, then end your turn: it finishes when Gray has a message, and that wakes you. Then call bot_read_replies, answer with bot_answer and call bot_wait again. An earlier wait ends when you call it again.",
             "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
             "annotations": hints(false)
         }));
@@ -1647,6 +1707,9 @@ async fn handle_tools_call(
             only(obj, &[])?;
             Ok(link::register_check(&st.home, &bot.name, origin).unwrap_or_else(|e| tool_error(&e.to_string())))
         }
+        wait::TOOL if wait::offered(&st.home, bot) => Ok(tool_error(
+            "You cannot wait in this kind of chat, so this cannot wake you. Tell the owner to ask you in their main chat with you instead. If this is that chat, make a schedule for yourself that calls bot_read_replies, then call gray_setup with checks_itself set to true.",
+        )),
         "bot_ask_bot" => {
             only(obj, &["to", "message"])?;
             let text = |key: &str| obj.get(key).and_then(Value::as_str).unwrap_or("").trim();

@@ -24,6 +24,7 @@ use crate::bots::store::{
     load_config, load_oauth, load_queue, new_pairing_code, now_secs, remove_bot, rotate_bot, update_config,
     validate_bot_name, visible_text, write_private,
 };
+use crate::bots::wait;
 
 const NOTE_TTL_SECS: u64 = 60;
 const APPROVE_WAIT: Duration = Duration::from_secs(3);
@@ -358,7 +359,7 @@ async fn send(home: &Path, name: &str, text: &str) -> anyhow::Result<String> {
             Err(_) => format!("{title} is working on it. Its answer will appear here."),
         });
     }
-    let wakes = bot.webhook_url.is_some() || link::subscribed(home, bot);
+    let wakes = bot.webhook_url.is_some() || link::subscribed(home, bot) || wait::waiting(bot);
     let later = format!("{title} will see it the next time it checks.");
     let Ok(done) = tokio::time::timeout(SEND_WAIT, send_outbound_message(home, name, text)).await else {
         return Ok(format!("Saved your message, but {title} did not respond in time. {later}"));
@@ -864,7 +865,9 @@ fn reach_section(home: &Path, bot: &BotRecord, preset: &Preset) -> Value {
         return json!({"id": "reach", "title": format!("How Gray reaches {title}"), "text": "Gray talks to it directly and gets its answers back.", "actions": []});
     }
     let task = bot.webhook_url.as_deref().is_some_and(|u| u.contains("/v1/claude_code/routines/"));
-    let mut text = if task {
+    let mut text = if wait::waiting(bot) {
+        format!("{title} is waiting for Gray, so it answers within about a minute.")
+    } else if task {
         format!("Gray starts a Claude scheduled task as soon as there is a message, and it answers for {title}.")
     } else if bot.webhook_url.is_some() {
         format!("Gray wakes {title} as soon as there is a message for it.")
@@ -873,6 +876,10 @@ fn reach_section(home: &Path, bot: &BotRecord, preset: &Preset) -> Value {
             true => format!("{title} asks Gray for news about once a minute."),
             false => format!("{title} was given a check to install, but Gray has not heard from it recently."),
         }
+    } else if bot.wait.is_some() {
+        format!(
+            "{title} has stopped waiting for Gray, so it only answers when it checks in. In your chat with it, say: Set up Gray."
+        )
     } else if link::subscribed(home, bot) {
         format!("{title} asked to hear about new messages, so Gray tells it right away.")
     } else {
@@ -885,7 +892,8 @@ fn reach_section(home: &Path, bot: &BotRecord, preset: &Preset) -> Value {
             Wake::Checks => format!("{checks} Gray cannot wake it, so an answer can take a while."),
         }
     };
-    if preset.wake == Wake::Webhook && !preset.wake_steps.is_empty() {
+    let covered = wait::waiting(bot) && bot.webhook_url.is_none();
+    if preset.wake == Wake::Webhook && !preset.wake_steps.is_empty() && !covered {
         let by_command = preset.wake_steps.contains("`gray bots ");
         if bot.webhook_url.is_none() {
             let mut steps: Vec<String> =

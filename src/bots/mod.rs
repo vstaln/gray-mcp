@@ -19,3 +19,4 @@ pub mod setup;
 pub mod store;
 pub mod tools;
 pub mod tunnel;
+pub mod wait;

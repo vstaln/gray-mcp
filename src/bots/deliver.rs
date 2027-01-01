@@ -14,6 +14,7 @@ use crate::bots::store::{
     APPROVED_PREFIX, BotRecord, bot_workdir, ct_eq_str, decode_whsec, ensure_bot_session, hmac_sha256_b64,
     hmac_sha256_hex, load_subscriptions, now_secs, random_hex, random_token, update_config,
 };
+use crate::bots::wait;
 
 const TURN_TIMEOUT: Duration = Duration::from_secs(600);
 const CLAUDE_TASKS: &str = "experimental-cc-routine-2026-04-01";
@@ -237,24 +238,25 @@ pub async fn push_reply_to_bot(home: &Path, bot: &BotRecord, reply_text: &str) -
         }
     }
 
-    if let Some(url) = bot.webhook_url.as_deref().filter(|u| !u.is_empty()) {
+    if let Some(url) = bot.webhook_url.as_deref().filter(|u| !u.is_empty() && !wait::waiting(bot)) {
         match deliver_webhook(url, bot, reply_text).await {
             Ok(()) => notes.push("delivered outbound webhook".into()),
             Err(e) => notes.push(format!("outbound webhook failed: {e}")),
         }
     }
 
-    if bot.check_hash.is_some() {
+    if bot.check_hash.is_some() || bot.wait.is_some() {
         let saved = update_config(home, |cfg| {
             if let Some(bot) = cfg.bots.get_mut(&bot.name) {
                 bot.news = true;
             }
             Ok(())
         });
-        notes.push(match saved {
-            Ok(()) => "waiting for its next check".into(),
-            Err(e) => format!("saving it for its next check failed: {e}"),
-        });
+        match saved {
+            Ok(()) if bot.check_hash.is_some() || wait::waiting(bot) => notes.push("waiting for its next check".into()),
+            Ok(()) => {}
+            Err(e) => notes.push(format!("saving it for its next check failed: {e}")),
+        }
     }
 
     notes
