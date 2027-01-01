@@ -24,7 +24,7 @@ use crate::bots::store::{
     update_oauth, update_queue, validate_bot_name, visible_text,
 };
 
-use crate::bots::trial;
+use crate::bots::link;
 
 const TEST_WAIT: Duration = Duration::from_secs(180);
 
@@ -666,12 +666,12 @@ async fn talk(home: &Path, name: &str, text: &str) -> anyhow::Result<String> {
 
 async fn test(home: &Path, raw_name: &str) -> anyhow::Result<()> {
     let name = validate_bot_name(raw_name)?;
-    if !trial::start(home, &name).await? {
-        println!("Send this to the bot within {} minutes:\n\n{}\n", TEST_WAIT.as_secs() / 60, trial::ASK_IT);
+    if !link::test(home, &name).await? {
+        println!("Send this to the bot within {} minutes:\n\n{}\n", TEST_WAIT.as_secs() / 60, link::ASK_IT);
     }
     let until = Instant::now() + TEST_WAIT;
     loop {
-        let found = load_config(home)?.bots.get(&name).and_then(|bot| trial::outcome(home, bot));
+        let found = load_config(home)?.bots.get(&name).and_then(|bot| link::outcome(home, bot));
         let found = found.ok_or_else(|| anyhow!("the test was called off"))?;
         if found.state != "testing" || Instant::now() >= until {
             println!("{}", found.text);

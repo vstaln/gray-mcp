@@ -12,7 +12,7 @@ use crate::bots::own::Own;
 use crate::bots::presets;
 use crate::bots::store::{
     APPROVED_PREFIX, BotRecord, bot_workdir, ct_eq_str, decode_whsec, ensure_bot_session, hmac_sha256_b64,
-    hmac_sha256_hex, load_subscriptions, now_secs, random_hex, random_token,
+    hmac_sha256_hex, load_subscriptions, now_secs, random_hex, random_token, update_config,
 };
 
 const TURN_TIMEOUT: Duration = Duration::from_secs(600);
@@ -241,6 +241,19 @@ pub async fn push_reply_to_bot(home: &Path, bot: &BotRecord, reply_text: &str) -
             Ok(()) => notes.push("delivered outbound webhook".into()),
             Err(e) => notes.push(format!("outbound webhook failed: {e}")),
         }
+    }
+
+    if bot.check_hash.is_some() {
+        let saved = update_config(home, |cfg| {
+            if let Some(bot) = cfg.bots.get_mut(&bot.name) {
+                bot.news = true;
+            }
+            Ok(())
+        });
+        notes.push(match saved {
+            Ok(()) => "waiting for its next check".into(),
+            Err(e) => format!("saving it for its next check failed: {e}"),
+        });
     }
 
     notes

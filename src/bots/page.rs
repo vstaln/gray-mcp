@@ -12,6 +12,7 @@ use crate::bots::cli::{approve_oauth_request, deny_oauth_request, deny_request, 
 use crate::bots::connect::{self, Found};
 use crate::bots::deliver::webhook_client;
 use crate::bots::fixed;
+use crate::bots::link::{self, Stage};
 use crate::bots::mine;
 use crate::bots::own;
 use crate::bots::presets::{self, OTHER, Place, Preset, Wake};
@@ -19,10 +20,9 @@ use crate::bots::service;
 use crate::bots::setup::effective_public_url;
 use crate::bots::store::{
     BotRecord, BotRequest, BotsConfig, OAuthState, PAIRING_TTL_SECS, PendingAuth, RequestStatus, add_bot, bots_dir,
-    load_config, load_oauth, load_queue, load_subscriptions, new_pairing_code, now_secs, remove_bot, rotate_bot,
-    update_config, validate_bot_name, visible_text, write_private,
+    load_config, load_oauth, load_queue, new_pairing_code, now_secs, remove_bot, rotate_bot, update_config,
+    validate_bot_name, visible_text, write_private,
 };
-use crate::bots::trial;
 
 const NOTE_TTL_SECS: u64 = 60;
 const APPROVE_WAIT: Duration = Duration::from_secs(3);
@@ -107,12 +107,12 @@ async fn act(home: &Path, head: &str, args: &[String]) -> anyhow::Result<String>
         "turn-off" => connect::turn_off(home, arg(0)?)?,
         "test" => {
             let title = bot_named(&load_config(home)?, arg(0)?)?.display_name.clone();
-            match trial::start(home, arg(0)?).await? {
+            match link::test(home, arg(0)?).await? {
                 true => format!("Testing {title}. The result shows here in a moment."),
-                false if copy_to_clipboard(trial::ASK_IT) => {
+                false if copy_to_clipboard(link::ASK_IT) => {
                     format!("Gray copied a message. Send it to {title}, and the result shows here.")
                 }
-                false => format!("Send this to {title}: {}", trial::ASK_IT),
+                false => format!("Send this to {title}: {}", link::ASK_IT),
             }
         }
         "copy-steps" => copy_steps(home, arg(0)?)?,
@@ -203,6 +203,14 @@ async fn act(home: &Path, head: &str, args: &[String]) -> anyhow::Result<String>
         "deny-auth" => {
             deny_oauth_request(home, arg(0)?)?;
             "Denied the sign-in.".into()
+        }
+        "pair" | "unpair" => {
+            let (one, two) = link::pair(home, arg(0)?, arg(1)?, head == "pair")?;
+            if head == "pair" {
+                format!("{one} and {two} can now ask each other questions.")
+            } else {
+                format!("{one} and {two} can no longer talk to each other.")
+            }
         }
         "send" => send(home, arg(0)?, &args[1..].join(" ")).await?,
         other => return Err(anyhow!("this page has no action called {other}")),
@@ -327,7 +335,7 @@ async fn send(home: &Path, name: &str, text: &str) -> anyhow::Result<String> {
             Err(_) => format!("{title} is working on it. Its answer will appear here."),
         });
     }
-    let wakes = bot.webhook_url.is_some() || subscribed(home, bot);
+    let wakes = bot.webhook_url.is_some() || link::subscribed(home, bot);
     let later = format!("{title} will see it the next time it checks.");
     let Ok(done) = tokio::time::timeout(SEND_WAIT, send_outbound_message(home, name, text)).await else {
         return Ok(format!("Saved your message, but {title} did not respond in time. {later}"));
@@ -356,7 +364,7 @@ fn render_main(home: &Path) -> anyhow::Result<Value> {
     let bots: Vec<Value> = kinds
         .iter()
         .map(|(bot, preset)| {
-            let (mut detail, warn) = state(&cfg, bot, preset.as_ref(), &queue);
+            let (mut detail, warn) = state(home, &cfg, bot, preset.as_ref(), &queue);
             let (test, _) = tested(home, bot);
             detail.push_str(&test);
             for ask in asked.iter().filter(|a| a.bot == bot.name && a.status == AskStatus::Waiting && !is_test(a)) {
@@ -604,7 +612,7 @@ fn render_bot(home: &Path, raw_name: &str) -> anyhow::Result<Value> {
     let queue = load_queue(home)?.requests;
     let running = service::listening(cfg.port);
     let title = &bot.display_name;
-    let (mut about, mut warn) = state(&cfg, bot, Some(&preset), &queue);
+    let (mut about, mut warn) = state(home, &cfg, bot, Some(&preset), &queue);
     let (test, bad) = tested(home, bot);
     about.push_str(&test);
     warn |= bad;
@@ -620,6 +628,16 @@ fn render_bot(home: &Path, raw_name: &str) -> anyhow::Result<Value> {
         sections.push(connect.clone());
     }
     sections.push(reach_section(home, bot, &preset));
+    let others: Vec<Value> =
+        cfg.bots.values().filter(|b| b.name != bot.name).map(|b| friend_row(home, bot, b)).collect();
+    if !others.is_empty() {
+        sections.push(json!({
+            "id": "friends",
+            "title": format!("Bots {title} can talk to"),
+            "text": "Linked bots can ask each other questions without your approval. You can read what they said on each bot's page.",
+            "rows": others,
+        }));
+    }
 
     let now = now_secs();
     let mut asked: Vec<Ask> = asks::load(home).into_iter().filter(|a| a.bot == bot.name && !is_test(a)).collect();
@@ -651,7 +669,7 @@ fn render_bot(home: &Path, raw_name: &str) -> anyhow::Result<Value> {
     ];
     if bot.a2a_url.is_some() {
         actions.remove(0);
-        actions[0]["primary"] = json!(true);
+        actions[0]["primary"] = json!(running);
     }
     if bot.off && !bot.met() {
         actions.drain(..actions.len() - 1);
@@ -659,7 +677,7 @@ fn render_bot(home: &Path, raw_name: &str) -> anyhow::Result<Value> {
     if bot.met() {
         let at = actions.len() - 1;
         actions.insert(at, json!({"label": "Turn off", "confirm": "Stop it and Gray from reaching each other?", "argv": ["bots", "page", "turn-off", bot.name]}));
-        actions.insert(at, json!({"label": "Test", "argv": ["bots", "page", "test", bot.name]}));
+        actions.insert(at, json!({"label": if link::stage(home, bot) == Stage::Done { "Test again" } else { "Test" }, "argv": ["bots", "page", "test", bot.name]}));
     }
     if !running {
         actions.insert(0, json!({"label": "Turn connections on", "primary": true, "argv": ["bots", "page", "start"]}));
@@ -781,7 +799,12 @@ fn reach_section(home: &Path, bot: &BotRecord, preset: &Preset) -> Value {
     }
     let mut text = if bot.webhook_url.is_some() {
         format!("Gray wakes {title} as soon as there is a message for it.")
-    } else if subscribed(home, bot) {
+    } else if bot.check_hash.is_some() {
+        match link::checking(bot) {
+            true => format!("{title} asks Gray for news about once a minute."),
+            false => format!("{title} was given a check to install, but Gray has not heard from it recently."),
+        }
+    } else if link::subscribed(home, bot) {
         format!("{title} asked to hear about new messages, so Gray tells it right away.")
     } else {
         match preset.wake {
@@ -960,7 +983,13 @@ fn signin(cfg: &BotsConfig, p: &PendingAuth) -> String {
     )
 }
 
-fn state(cfg: &BotsConfig, bot: &BotRecord, preset: Option<&Preset>, queue: &[BotRequest]) -> (String, bool) {
+fn state(
+    home: &Path,
+    cfg: &BotsConfig,
+    bot: &BotRecord,
+    preset: Option<&Preset>,
+    queue: &[BotRequest],
+) -> (String, bool) {
     let own = || queue.iter().filter(|r| r.bot == bot.name);
     if own().any(|r| r.status == RequestStatus::Pending) {
         return ("Waiting for your approval".into(), true);
@@ -994,8 +1023,14 @@ fn state(cfg: &BotsConfig, bot: &BotRecord, preset: Option<&Preset>, queue: &[Bo
         );
     }
     let seen = match bot.last_seen_at {
-        Some(at) => format!("Connected, last seen {}.", ago(at, now_secs())),
-        None => "Connected.".into(),
+        Some(at) => format!("last seen {}", ago(at, now_secs())),
+        None => "not seen yet".into(),
+    };
+    let seen = match link::stage(home, bot) {
+        Stage::Done => format!("Connected, {seen}."),
+        Stage::Testing => format!("Signed in, {seen}. Waiting for {} to answer a test.", bot.display_name),
+        Stage::Failed => return (format!("Signed in, {seen}. {} did not answer the test.", bot.display_name), true),
+        Stage::Untested | Stage::WakeMissing => format!("Signed in, {seen}. Not tested yet."),
     };
     match own().next_back().map(|r| r.status) {
         Some(RequestStatus::Running) => (format!("{seen} Gray is working on its message."), false),
@@ -1022,6 +1057,27 @@ fn ask_row(ask: &Ask, now: u64) -> Value {
     json!({"id": format!("ask-{}", ask.id), "title": title, "detail": detail, "text": text.join("\n\n")})
 }
 
+fn friend_row(home: &Path, bot: &BotRecord, other: &BotRecord) -> Value {
+    let linked = bot.friends.contains(&other.name);
+    let action = if linked {
+        json!({"label": "Unlink", "argv": ["bots", "page", "unpair", bot.name, other.name]})
+    } else {
+        json!({
+            "label": "Link",
+            "confirm": format!("Let {} and {} talk without asking you?", bot.display_name, other.display_name),
+            "argv": ["bots", "page", "pair", bot.name, other.name],
+        })
+    };
+    json!({
+        "id": format!("friend-{}", other.name),
+        "logo": logo(presets::of(home, other).as_ref()),
+        "icon": "bot",
+        "title": other.display_name,
+        "detail": if linked { "Linked" } else { "Not linked" },
+        "actions": [action],
+    })
+}
+
 fn past_row(home: &Path, r: &BotRequest, now: u64) -> Value {
     let when = ago(r.updated_at, now);
     let detail = match r.status {
@@ -1043,23 +1099,18 @@ fn past_row(home: &Path, r: &BotRequest, now: u64) -> Value {
 }
 
 fn is_test(ask: &Ask) -> bool {
-    ask.by.as_deref() == Some(trial::TEST)
+    ask.test.is_some()
 }
 
 fn tested(home: &Path, bot: &BotRecord) -> (String, bool) {
-    match trial::outcome(home, bot).filter(|_| bot.met()) {
+    match link::outcome(home, bot).filter(|_| bot.met()) {
         Some(t) if t.state == "testing" => (format!("\n{}", t.text), false),
         Some(t) => {
-            let when = ago(bot.tested_at.unwrap_or_default(), now_secs());
+            let when = ago(bot.test_at.unwrap_or_default(), now_secs());
             (format!("\n{} Tested {when}.", t.text), t.state != "both")
         }
         None => (String::new(), false),
     }
-}
-
-fn subscribed(home: &Path, bot: &BotRecord) -> bool {
-    let subs = load_subscriptions(home).unwrap_or_default();
-    subs.items.values().any(|s| s.bot == bot.name && s.expires_at > now_secs())
 }
 
 fn needs_address(cfg: &BotsConfig, preset: &Preset) -> bool {

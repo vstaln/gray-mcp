@@ -71,6 +71,29 @@ pub struct BotRecord {
     pub tested_at: Option<u64>,
     #[serde(default)]
     pub off: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked_at: Option<u64>,
+    #[serde(default)]
+    pub news: bool,
+    #[serde(default)]
+    pub checks_itself: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub friends: Vec<String>,
+}
+
+impl BotRecord {
+    pub fn unprove(&mut self) {
+        self.tested_at = None;
+        self.test_at = None;
+        self.check_hash = None;
+        self.checked_at = None;
+        self.news = false;
+        self.checks_itself = false;
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -541,6 +564,12 @@ pub fn add_bot(home: &Path, raw_name: &str, kind_override: Option<&str>) -> anyh
             asked_at: None,
             tested_at: None,
             off: false,
+            test_at: None,
+            check_hash: None,
+            checked_at: None,
+            news: false,
+            checks_itself: false,
+            friends: Vec::new(),
         };
         ensure_bot_session(home, &session_id, &display_name)?;
         cfg.bots.insert(name.clone(), record.clone());
@@ -568,6 +597,7 @@ pub fn rotate_bot(home: &Path, raw_name: &str) -> anyhow::Result<CreatedBot> {
         bot.pairing_expires_at = now_secs() + PAIRING_TTL_SECS;
         bot.oauth_client_secret_hash = sha256_hex(&raw_client_secret);
         bot.oauth_tokens.clear();
+        bot.unprove();
         let record = bot.clone();
         Ok(CreatedBot { record, raw_token, raw_pairing_code, raw_client_secret })
     })
@@ -587,7 +617,12 @@ pub fn new_pairing_code(home: &Path, raw_name: &str) -> anyhow::Result<(BotRecor
 
 pub fn remove_bot(home: &Path, raw_name: &str) -> anyhow::Result<BotRecord> {
     let name = validate_bot_name(raw_name)?;
-    let removed = update_config(home, |cfg| cfg.bots.remove(&name).ok_or_else(|| anyhow!("no bot named '{name}'")))?;
+    let removed = update_config(home, |cfg| {
+        for other in cfg.bots.values_mut() {
+            other.friends.retain(|f| *f != name);
+        }
+        cfg.bots.remove(&name).ok_or_else(|| anyhow!("no bot named '{name}'"))
+    })?;
     let _ = std::fs::remove_dir(bot_workdir(home, &removed.session_id));
     if !read_bot_transcript(home, &removed.session_id, 1).is_empty() {
         let _ = std::fs::remove_file(home.join("sessions").join(format!("{}.standing", removed.session_id)));
