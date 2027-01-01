@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
 use crate::bots::wait::Wait;
+use crate::bots::wake::Missed;
 use crate::bots::{asks, presets};
 
 pub const ASKS_PER_DAY: usize = 20;
@@ -88,6 +89,10 @@ pub struct BotRecord {
     pub checks_itself: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait: Option<Wait>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missed: Option<Missed>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reached: Option<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub friends: Vec<String>,
 }
@@ -101,6 +106,8 @@ impl BotRecord {
         self.news = false;
         self.checks_itself = false;
         self.wait = None;
+        self.missed = None;
+        self.reached = None;
     }
 }
 
@@ -580,6 +587,8 @@ pub fn add_bot(home: &Path, raw_name: &str, kind_override: Option<&str>) -> anyh
             news: false,
             checks_itself: false,
             wait: None,
+            missed: None,
+            reached: None,
             friends: Vec::new(),
         };
         ensure_bot_session(home, &session_id, &display_name)?;

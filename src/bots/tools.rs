@@ -14,6 +14,7 @@ use crate::bots::store::{
     visible_text,
 };
 use crate::bots::wait;
+use crate::bots::wake;
 
 const DEFAULT_WAIT: u64 = 120;
 const MAX_WAIT: u64 = 600;
@@ -100,9 +101,10 @@ async fn list(home: &Path) -> anyhow::Result<String> {
             "it is not woken and checks for messages itself"
         };
         let seen = bot.last_seen_at.map_or_else(|| "never".into(), |t| ago(t, now));
+        let asleep = wake::asleep(home, bot).map(|why| format!("; for the user: {why}")).unwrap_or_default();
         let open = all.iter().filter(|a| a.bot == bot.name && a.status == AskStatus::Waiting).count();
         out.push_str(&format!(
-            "{}: {}; connected: {}; answered a test: {}; last seen: {seen}; {woken}; open asks: {open}\n",
+            "{}: {}; connected: {}; answered a test: {}; last seen: {seen}; {woken}; open asks: {open}{asleep}\n",
             bot.name,
             presets::label(home, bot),
             if bot.met() { "yes" } else { "no" },
@@ -146,6 +148,12 @@ async fn ask(home: &Path, args: &Value, session: Option<&str>) -> anyhow::Result
             AskStatus::Answered => return wrap(&current),
             AskStatus::Failed => return Err(anyhow!("{}", failed(&current)?)),
             AskStatus::Cancelled => return Ok(format!("The question {} was cancelled.", ask.id)),
+            AskStatus::Waiting if current.held => {
+                return Ok(format!(
+                    "{} is offline. Gray asks it as soon as it is back. The ask id is {}; read the answer later with bots_read.",
+                    bot.display_name, ask.id
+                ));
+            }
             AskStatus::Waiting if Instant::now() >= deadline => break,
             AskStatus::Waiting => tokio::time::sleep(Duration::from_millis(500)).await,
         }

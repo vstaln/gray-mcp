@@ -25,6 +25,7 @@ use crate::bots::store::{
     validate_bot_name, visible_text, write_private,
 };
 use crate::bots::wait;
+use crate::bots::wake;
 
 const NOTE_TTL_SECS: u64 = 60;
 const APPROVE_WAIT: Duration = Duration::from_secs(3);
@@ -862,7 +863,8 @@ fn reach_section(home: &Path, bot: &BotRecord, preset: &Preset) -> Value {
         return json!({"id": "reach", "title": format!("How Gray reaches {title}"), "text": text, "actions": actions});
     }
     if bot.a2a_url.is_some() {
-        return json!({"id": "reach", "title": format!("How Gray reaches {title}"), "text": "Gray talks to it directly and gets its answers back.", "actions": []});
+        let text = "Gray talks to it directly and gets its answers back. If it is offline, Gray sends what your bots asked it once it is back.";
+        return json!({"id": "reach", "title": format!("How Gray reaches {title}"), "text": text, "actions": []});
     }
     let task = bot.webhook_url.as_deref().is_some_and(|u| u.contains("/v1/claude_code/routines/"));
     let mut text = if wait::waiting(bot) {
@@ -1113,7 +1115,10 @@ fn state(
     let known = if bot.api_key.is_some() && !bot.signed_in() { "Gray has your key" } else { "Signed in" };
     let seen = if bot.signed_in() || bot.a2a_url.is_some() { format!(", {seen}") } else { String::new() };
     let seen = match link::stage(home, bot) {
-        Stage::Done => format!("Connected{seen}."),
+        Stage::Done => match wake::asleep(home, bot) {
+            Some(why) => return (format!("Connected{seen}.\n{why}"), true),
+            None => format!("Connected{seen}."),
+        },
         Stage::Testing => format!("{known}{seen}. Waiting for {} to answer a test.", bot.display_name),
         Stage::Failed => return (format!("{known}{seen}. {} did not answer the test.", bot.display_name), true),
         Stage::Untested | Stage::WakeMissing => format!("{known}{seen}. Not tested yet."),
@@ -1127,6 +1132,9 @@ fn state(
 
 fn ask_row(ask: &Ask, now: u64) -> Value {
     let detail = match ask.status {
+        AskStatus::Waiting if ask.held => {
+            format!("{} asked {}. Gray sends it when the bot is back", ask.asker(), ago(ask.created_at, now))
+        }
         AskStatus::Waiting => format!("{} asked {}, no answer yet", ask.asker(), ago(ask.created_at, now)),
         AskStatus::Answered => format!("{} asked, answered {}", ask.asker(), ago(ask.updated_at, now)),
         AskStatus::Cancelled => format!("Cancelled {}", ago(ask.updated_at, now)),

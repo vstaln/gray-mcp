@@ -326,6 +326,12 @@ its place: its page shows how, and Gray wakes it with the address and key that
 the task gives you. Gray
 sends no email, so bots that can only be woken by email check by themselves.
 
+**When a wake-up fails.** Gray tries again after 1, 5, 15 and 30 minutes, then
+every hour for a week. A bot that was woken and then stayed silent for 10 minutes
+is woken once more. A question from your bots to a bot on this computer that is
+offline is kept for a day and sent as soon as it is back. A bot that Gray can't
+wake says so on its page, with the one step that fixes it.
+
 **Linking bots.** Link on a bot's page lets two bots ask each other questions
 with `bot_ask_bot`, without your approval and at most 30 an hour for each bot.
 Bots you have not linked cannot see or reach each other.
