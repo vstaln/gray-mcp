@@ -22,6 +22,7 @@ pub struct Bot {
     pub session: String,
     pub wake: Option<String>,
     pub paused: bool,
+    pub held: bool,
     pub wants: String,
     pub needs: Vec<String>,
     pub by: String,
@@ -78,6 +79,7 @@ fn load(home: &Path, id: &str) -> Option<Bot> {
         session: Some(text("session")).filter(plain).unwrap_or_default(),
         wake: Some(text("wake")).filter(|w| !w.is_empty()),
         paused: said.get("paused") == Some(&json!(true)),
+        held: said.get("held") == Some(&json!(true)),
         since: Some(text("created_at")).filter(|s| !s.is_empty()).unwrap_or_else(|| text("made")),
         look,
         job,
@@ -253,7 +255,7 @@ pub fn run_at(home: &Path, bot: &Bot, when: &str) -> anyhow::Result<String> {
     let (when, mut wake, mut note) = (tidy(when, 80), None, String::new());
     if !when.is_empty() {
         let chat = bot.chat(home)?;
-        let job = ["cron", "add", &when, "Do your job now.", "--name", &bot.name, "--deliver", "origin"];
+        let job = ["cron", "add", &when, DO_IT, "--name", &bot.name, "--deliver", "origin"];
         let said = gray(&[&job[..], &["--origin-session", &chat]].concat())?;
         let added = said.lines().find_map(|l| l.strip_prefix("added ")?.split_whitespace().next());
         wake = Some(added.ok_or_else(|| anyhow!("Gray did not say that it was added"))?.to_string());
@@ -261,12 +263,16 @@ pub fn run_at(home: &Path, bot: &Bot, when: &str) -> anyhow::Result<String> {
             note = "It starts once the gateway runs: gray gateway install".into();
         }
     }
-    save(home, &bot.id, json!({"when": when, "wake": wake, "paused": false, "wants": ""}))?;
+    save(home, &bot.id, json!({"when": when, "wake": wake, "paused": false, "held": false, "wants": ""}))?;
     let Some(old) = &bot.wake else { return Ok(note) };
     if let Err(e) = gray(&["cron", "remove", old]).map(drop)
         && !e.to_string().contains("unknown cron job")
     {
-        save(home, &bot.id, json!({"when": bot.when, "wake": old, "paused": bot.paused, "wants": bot.wants}))?;
+        save(
+            home,
+            &bot.id,
+            json!({"when": bot.when, "wake": old, "paused": bot.paused, "held": bot.held, "wants": bot.wants}),
+        )?;
         if let Some(wake) = &wake {
             gray(&["cron", "remove", wake])?;
         }
@@ -292,7 +298,14 @@ pub fn daily(home: &Path, bot: &Bot, most: Option<u64>) -> anyhow::Result<Today>
 pub fn pause(home: &Path, bot: &Bot, on: bool) -> anyhow::Result<()> {
     let Some(wake) = &bot.wake else { return Ok(()) };
     gray(&["cron", if on { "pause" } else { "resume" }, wake])?;
-    save(home, &bot.id, json!({"paused": on}))
+    save(home, &bot.id, json!({"paused": on, "held": on && bot.held}))
+}
+
+pub fn hold(home: &Path, bot: &Bot, on: bool) -> anyhow::Result<()> {
+    if let Some(wake) = bot.wake.as_ref().filter(|_| !bot.paused) {
+        gray(&["cron", if on { "pause" } else { "resume" }, wake])?;
+    }
+    save(home, &bot.id, json!({"held": on && bot.wake.is_some()}))
 }
 
 pub fn rename(home: &Path, bot: &Bot, name: &str) -> anyhow::Result<()> {
@@ -302,6 +315,8 @@ pub fn rename(home: &Path, bot: &Bot, name: &str) -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+pub const DO_IT: &str = "Do your job now.";
 
 pub const OLD: &str = "mybots";
 

@@ -34,7 +34,7 @@ fn item(line: &str) -> Option<&str> {
     rest.starts_with(char::is_whitespace).then(|| rest.trim_start())
 }
 
-fn waits(text: &str) -> bool {
+pub fn waits(text: &str) -> bool {
     let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty()).rev();
     lines.find(|l| item(l).is_none()).is_some_and(|l| l.trim_end_matches(['*', '_', ' ']).ends_with('?'))
 }

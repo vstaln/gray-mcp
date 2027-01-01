@@ -9,4 +9,5 @@ pub mod paint;
 pub mod shape;
 pub mod thread;
 pub mod tools;
+pub mod wait;
 pub mod wall;
