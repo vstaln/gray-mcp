@@ -13,6 +13,7 @@ use crate::bots::data;
 use crate::bots::deliver::{push_reply_to_bot, run_bot_turn, webhook_client};
 use crate::bots::fixed;
 use crate::bots::http;
+use crate::bots::mine::{keep, pack::Pack};
 use crate::bots::own;
 use crate::bots::page;
 use crate::bots::presets;
@@ -38,6 +39,26 @@ pub enum BotsCmd {
         kind: Option<String>,
         #[arg(long, help = "Change the port the bot server uses")]
         port: Option<u16>,
+    },
+    #[command(about = "Save one of your own bots as a file to send to someone")]
+    Share {
+        #[arg(help = "Its name")]
+        name: String,
+        #[arg(help = "A folder or file; your Downloads folder if left out")]
+        to: Option<std::path::PathBuf>,
+        #[arg(long, default_value = "", help = "What it does, in one short sentence")]
+        about: String,
+        #[arg(long, value_delimiter = ',', help = "Plugins it can't work without")]
+        needs: Vec<String>,
+        #[arg(long, default_value = "", help = "The name to show as its maker")]
+        by: String,
+    },
+    #[command(about = "Add a bot that someone shared with you")]
+    Take {
+        #[arg(help = "The .bot.json file")]
+        file: std::path::PathBuf,
+        #[arg(long, help = "Do not ask to confirm")]
+        yes: bool,
     },
     #[command(about = "List your bots")]
     List {
@@ -198,6 +219,19 @@ pub async fn run(cmd: BotsCmd) -> anyhow::Result<()> {
                     &created.raw_client_secret,
                 )
             );
+        }
+        BotsCmd::Share { name, to, about, needs, by } => {
+            let pack = Pack::of(&keep::find(&home, &name)?, &about, &needs, &by)?;
+            println!("Saved {}. It holds this and nothing else:\n", pack.save(to.as_deref())?.display());
+            println!("{}", serde_json::to_string_pretty(&pack.json())?);
+        }
+        BotsCmd::Take { file, yes } => {
+            let pack = Pack::read(&file)?;
+            println!("{}", pack.told(&home));
+            if !yes {
+                confirm("Add it?")?;
+            }
+            println!("Added {}. It is on the Bots page.", pack.add(&home)?.name);
         }
         BotsCmd::List { name, json } if json || name.is_some() => {
             println!("{}", data::all(&home, name.as_deref()).await?);
@@ -379,15 +413,7 @@ pub async fn run(cmd: BotsCmd) -> anyhow::Result<()> {
             })?;
             println!("{}\nApproving gives it access as: {bot}", describe_auth(&cfg, pending));
             if !yes {
-                ensure!(
-                    std::io::stdin().is_terminal(),
-                    "not approved; run this in a terminal to confirm, or add --yes"
-                );
-                print!("Approve this sign-in? [y/N] ");
-                std::io::stdout().flush()?;
-                let mut answer = String::new();
-                std::io::stdin().read_line(&mut answer)?;
-                ensure!(matches!(answer.trim(), "y" | "Y" | "yes"), "not approved");
+                confirm("Approve this sign-in?")?;
             }
             println!("{}", approve_oauth_request(&home, &auth_id, &bot)?);
         }
@@ -407,6 +433,16 @@ pub async fn run(cmd: BotsCmd) -> anyhow::Result<()> {
             page::run(&home, &args).await?;
         }
     }
+    Ok(())
+}
+
+fn confirm(what: &str) -> anyhow::Result<()> {
+    ensure!(std::io::stdin().is_terminal(), "not approved; run this in a terminal to confirm, or add --yes");
+    print!("{what} [y/N] ");
+    std::io::stdout().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    ensure!(matches!(answer.trim(), "y" | "Y" | "yes"), "not approved");
     Ok(())
 }
 
