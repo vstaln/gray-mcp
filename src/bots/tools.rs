@@ -85,6 +85,8 @@ async fn list(home: &Path) -> anyhow::Result<String> {
         let online = a2a::online(bot).await;
         let woken = if let Some(online) = online {
             if online { "online, Gray talks to it directly" } else { "offline right now, so it cannot answer" }
+        } else if bot.api_key.is_some() {
+            "Gray talks to it directly with the user's key; each new question uses the user's plan there"
         } else if subs.items.values().any(|s| s.bot == bot.name && s.expires_at > now) {
             "Gray tells it about new messages"
         } else if bot.webhook_url.is_some() {
@@ -131,7 +133,7 @@ async fn ask(home: &Path, args: &Value, session: Option<&str>) -> anyhow::Result
     let context = if follow_up { asks::conversation(home, &name, session) } else { None };
     let ask = asks::create(home, &name, message, session, context)?;
     let deadline = Instant::now() + Duration::from_secs(wait);
-    let direct = bot.a2a_url.is_some();
+    let direct = bot.direct();
     let notes = link::deliver(home, bot, &ask).await;
     loop {
         let Some(current) = asks::load(home).into_iter().find(|a| a.id == ask.id) else {
@@ -168,7 +170,8 @@ fn allowed(home: &Path, cfg: &BotsConfig, bot: &BotRecord, session: &str) -> any
     let now = now_secs();
     let mine: Vec<Ask> = asks::load(home).into_iter().filter(|a| a.by.as_deref() == Some(session)).collect();
     let open = mine.iter().find(|a| a.bot == bot.name && a.status == AskStatus::Waiting);
-    if let Some(open) = open.filter(|a| bot.a2a_url.is_some() && now.saturating_sub(a.created_at) < 1800) {
+    if let Some(open) = open.filter(|a| bot.direct() && now.saturating_sub(a.created_at) < a2a::patience(bot).as_secs())
+    {
         return Err(anyhow!(
             "{title} is still working on {}. Read its answer with bots_read before you ask again.",
             open.id
