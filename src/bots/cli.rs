@@ -10,14 +10,16 @@ use crate::bots::asks::{self, AskStatus};
 use crate::bots::connect;
 use crate::bots::deliver::{push_reply_to_bot, run_bot_turn, webhook_client};
 use crate::bots::http;
+use crate::bots::own;
 use crate::bots::page;
 use crate::bots::presets;
 use crate::bots::service;
 use crate::bots::setup::{effective_public_url, format_add_instructions, format_setup_instructions, tunnel_commands};
 use crate::bots::store::{
-    BotsConfig, PAIRING_TTL_SECS, PendingAuth, RequestStatus, add_bot, append_session_message, ensure_bot_session,
-    load_config, load_oauth, load_queue, load_subscriptions, new_pairing_code, now_secs, remove_bot, rotate_bot,
-    update_config, update_oauth, update_queue, validate_bot_name, visible_text,
+    ASKS_PER_DAY, BotRequest, BotsConfig, PAIRING_TTL_SECS, PendingAuth, RequestStatus, add_bot,
+    append_session_message, ensure_bot_session, load_config, load_oauth, load_queue, load_subscriptions,
+    new_pairing_code, now_secs, remove_bot, rotate_bot, update_config, update_oauth, update_queue, validate_bot_name,
+    visible_text,
 };
 
 #[derive(Subcommand, Debug)]
@@ -84,6 +86,13 @@ pub enum BotsCmd {
         #[arg(long, help = "Forget the address and the key")]
         clear: bool,
     },
+    #[command(about = "Show or set how many times a day one chat may ask outside bots")]
+    Limit {
+        #[arg(value_parser = clap::value_parser!(u8).range(0..=100), help = "A number up to 100; 0 stops them")]
+        times: Option<u8>,
+    },
+    #[command(about = "Show who asked which outside bot for what")]
+    Asks,
     #[command(about = "Connect a bot in one step")]
     Connect {
         #[arg(help = "The bot's name, for example hermes")]
@@ -282,6 +291,23 @@ pub async fn run(cmd: BotsCmd) -> anyhow::Result<()> {
                 }
             );
         }
+        BotsCmd::Limit { times } => {
+            let limit = update_config(&home, |cfg| {
+                cfg.asks_per_day = times.map(usize::from).or(cfg.asks_per_day);
+                Ok(cfg.asks_per_day.unwrap_or(ASKS_PER_DAY))
+            })?;
+            println!(
+                "One chat or bot may ask outside bots {limit} times a day. What you send yourself does not count."
+            );
+        }
+        BotsCmd::Asks => {
+            for a in asks::load(&home) {
+                let state = serde_json::to_value(a.status)?;
+                let text = visible_text(&a.text).split_whitespace().collect::<Vec<_>>().join(" ");
+                let state = state.as_str().unwrap_or_default();
+                println!("{} -> {} ({state}): {}", a.asker(), a.bot, text.chars().take(120).collect::<String>());
+            }
+        }
         BotsCmd::Deliver { id } => a2a::deliver(&home, &id).await?,
         BotsCmd::Connect { name } => println!("{}", connect::connect(&home, &name).await?),
         BotsCmd::Start => println!("{}", service::start(&home)?),
@@ -417,7 +443,8 @@ pub fn format_approvals(home: &Path) -> anyhow::Result<String> {
     if !pending_msgs.is_empty() {
         out.push_str("Messages from bots:\n");
         for r in pending_msgs {
-            out.push_str(&format!("  {}  [{}]  full message:\n", r.id, r.bot));
+            let to = r.to.as_deref().map(|id| format!(" for your bot {id}")).unwrap_or_default();
+            out.push_str(&format!("  {}  [{}]{to}  full message:\n", r.id, r.bot));
             for line in visible_text(&r.text).lines() {
                 out.push_str(&format!("    | {line}\n"));
             }
@@ -442,7 +469,7 @@ pub fn format_approvals(home: &Path) -> anyhow::Result<String> {
 }
 
 pub async fn approve_request(home: &Path, request_id: &str) -> anyhow::Result<String> {
-    let (bot, text) = update_queue(home, |queue| {
+    let (bot, to, text) = update_queue(home, |queue| {
         let item = queue
             .requests
             .iter_mut()
@@ -451,12 +478,19 @@ pub async fn approve_request(home: &Path, request_id: &str) -> anyhow::Result<St
         ensure!(item.status == RequestStatus::Pending, "request '{request_id}' is not pending");
         let cfg = load_config(home)?;
         let bot = cfg.bots.get(&item.bot).cloned().ok_or_else(|| anyhow!("bot '{}' no longer exists", item.bot))?;
+        if let Some(id) = &item.to {
+            let own = own::find(home, id).ok_or_else(|| anyhow!("your bot '{id}' is gone"))?;
+            ensure!(!own.session.is_empty(), "{} has no chat yet; open it once first", own.name);
+            ensure!(own.standing(home)["paused"] != true, "{} is paused", own.name);
+        }
         item.status = RequestStatus::Running;
         item.updated_at = now_secs();
-        Ok((bot, item.text.clone()))
+        Ok((bot, item.to.clone(), item.text.clone()))
     })?;
 
-    let outcome = run_bot_turn(home, &bot, &text).await;
+    let own = to.and_then(|id| own::find(home, &id));
+    let outcome = run_bot_turn(home, &bot, own.as_ref(), &text).await;
+    let busy = outcome.as_ref().is_err_and(|e| e.to_string().contains("already open in another process"));
     update_queue(home, |queue| {
         let item = queue
             .requests
@@ -469,6 +503,7 @@ pub async fn approve_request(home: &Path, request_id: &str) -> anyhow::Result<St
                 item.reply = Some(reply.clone());
                 item.error = None;
             }
+            Err(_) if busy => item.status = RequestStatus::Pending,
             Err(e) => {
                 item.status = RequestStatus::Failed;
                 item.error = Some(e.to_string());
@@ -477,20 +512,38 @@ pub async fn approve_request(home: &Path, request_id: &str) -> anyhow::Result<St
         item.updated_at = now_secs();
         Ok(())
     })?;
+    let who = own.as_ref().map_or(&bot.display_name, |o| &o.name);
+    ensure!(!busy, "{who}'s chat is open or busy. Close it, then approve this again.");
     let reply = outcome.map_err(|e| anyhow!("request {request_id} failed: {e}"))?;
     let notes = if bot.a2a_url.is_some() {
-        let said = format!("This is the answer to what you asked Gray:\n\n{text}\n\nAnswer:\n\n{reply}");
+        let said = format!(
+            "This is the answer to what you asked {}:\n\n{text}\n\nAnswer:\n\n{reply}",
+            own.as_ref().map_or("Gray", |o| &o.name)
+        );
         a2a::start(&asks::create(home, &bot.name, &said, None, None)?)?;
         vec![format!("sent to {}", bot.display_name)]
     } else {
         push_reply_to_bot(home, &bot, &reply).await
     };
     let push_note = if notes.is_empty() {
-        format!("Reply stored in '{}' chat ({}).", bot.display_name, bot.session_id)
+        format!("The answer is in {who}'s chat.")
     } else {
-        format!("Reply stored in '{}' chat ({}); {}.", bot.display_name, bot.session_id, notes.join("; "))
+        format!("The answer is in {who}'s chat; {}.", notes.join("; "))
     };
     Ok(format!("Approved {request_id} for '{}'.\n{push_note}\n\n{reply}", bot.name))
+}
+
+pub fn serving(home: &Path, bot: &str, session: &str) -> anyhow::Result<bool> {
+    let own = own::of_session(home, session).map(|o| o.id);
+    let same = load_config(home)?.bots.get(bot).is_some_and(|b| b.session_id == session);
+    let fresh = |r: &BotRequest| now_secs().saturating_sub(r.updated_at) < 600;
+    let running = load_queue(home)?.requests;
+    Ok(running.iter().any(|r| {
+        r.bot == bot
+            && r.status == RequestStatus::Running
+            && fresh(r)
+            && if r.to.is_some() { r.to == own } else { same }
+    }))
 }
 
 pub fn deny_request(home: &Path, request_id: &str) -> anyhow::Result<String> {

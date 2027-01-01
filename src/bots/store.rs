@@ -14,6 +14,7 @@ use subtle::ConstantTimeEq;
 
 use crate::bots::{asks, presets};
 
+pub const ASKS_PER_DAY: usize = 20;
 pub const DEFAULT_PORT: u16 = 7865;
 pub const MAX_QUEUE_ITEMS: usize = 200;
 pub const MAX_OAUTH_CLIENTS: usize = 100;
@@ -80,6 +81,8 @@ pub struct BotsConfig {
     pub tunnel_url: Option<String>,
     #[serde(default)]
     pub allowed_hosts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asks_per_day: Option<usize>,
     #[serde(default)]
     pub bots: BTreeMap<String, BotRecord>,
 }
@@ -106,6 +109,7 @@ impl Default for BotsConfig {
             tunnel: false,
             tunnel_url: None,
             allowed_hosts: Vec::new(),
+            asks_per_day: None,
             bots: BTreeMap::new(),
         }
     }
@@ -125,6 +129,8 @@ pub enum RequestStatus {
 pub struct BotRequest {
     pub id: String,
     pub bot: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
     pub text: String,
     pub status: RequestStatus,
     pub created_at: u64,

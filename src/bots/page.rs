@@ -11,6 +11,7 @@ use crate::bots::asks::{self, Ask, AskStatus};
 use crate::bots::cli::{approve_oauth_request, deny_oauth_request, deny_request, redirect_host, send_outbound_message};
 use crate::bots::connect::{self, Found};
 use crate::bots::deliver::webhook_client;
+use crate::bots::own;
 use crate::bots::presets::{self, OTHER, Place, Preset, Wake};
 use crate::bots::service;
 use crate::bots::setup::{effective_public_url, tunnel_commands};
@@ -279,13 +280,17 @@ fn approve(home: &Path, id: &str) -> anyhow::Result<String> {
     let request = find()?;
     ensure!(request.status == RequestStatus::Pending, "that message was already handled");
     let name = bot_named(&load_config(home)?, &request.bot)?.display_name.clone();
+    let chat = request.to.as_deref().and_then(|id| own::find(home, id)).map_or_else(|| name.clone(), |o| o.name);
     match run_apart(home, &["bots", "approve", id], APPROVE_WAIT)? {
-        Some(true) => Ok(format!("Approved. Gray's answer is in the {name} chat.")),
+        Some(true) => Ok(format!("Approved. The answer is in the {chat} chat.")),
+        Some(false) if find()?.status == RequestStatus::Pending => {
+            Err(anyhow!("the chat it goes to is open or busy; close it, then approve this again"))
+        }
         Some(false) => {
             let why = find()?.error.unwrap_or_else(|| "it stopped early".into());
             Err(anyhow!("Gray could not answer {name}: {why}"))
         }
-        None => Ok(format!("Approved. Gray is working on it, and the answer will appear in the {name} chat.")),
+        None => Ok(format!("Approved. Gray is working on it, and the answer will appear in the {chat} chat.")),
     }
 }
 
@@ -765,7 +770,10 @@ fn waiting_rows(home: &Path, cfg: &BotsConfig, queue: &[BotRequest], only: Optio
             "id": format!("req-{}", r.id),
             "logo": cfg.bots.get(&r.bot).and_then(|b| logo(presets::of(home, b).as_ref())),
             "icon": "message",
-            "title": format!("Message from {from}"),
+            "title": match r.to.as_deref().and_then(|id| own::find(home, id)) {
+                Some(own) => format!("{from} asks {}", own.name),
+                None => format!("Message from {from}"),
+            },
             "detail": format!("Sent {}, request {}", ago(r.created_at, now), r.id),
             "text": literal_block(&r.text),
             "tone": "warn",
@@ -870,8 +878,8 @@ fn state(cfg: &BotsConfig, bot: &BotRecord, preset: Option<&Preset>, queue: &[Bo
 
 fn ask_row(ask: &Ask, now: u64) -> Value {
     let detail = match ask.status {
-        AskStatus::Waiting => format!("Asked {}, no answer yet", ago(ask.created_at, now)),
-        AskStatus::Answered => format!("Answered {}", ago(ask.updated_at, now)),
+        AskStatus::Waiting => format!("{} asked {}, no answer yet", ask.asker(), ago(ask.created_at, now)),
+        AskStatus::Answered => format!("{} asked, answered {}", ask.asker(), ago(ask.updated_at, now)),
         AskStatus::Cancelled => format!("Cancelled {}", ago(ask.updated_at, now)),
         AskStatus::Failed => visible_text(ask.error.as_deref().unwrap_or("No answer")),
     };

@@ -6,9 +6,13 @@ use serde_json::{Value, json};
 
 use crate::bots::a2a;
 use crate::bots::asks::{self, Ask, AskStatus};
+use crate::bots::cli::serving;
 use crate::bots::deliver::push_reply_to_bot;
 use crate::bots::presets;
-use crate::bots::store::{load_config, load_subscriptions, now_secs, random_hex, validate_bot_name, visible_text};
+use crate::bots::store::{
+    ASKS_PER_DAY, BotRecord, BotsConfig, load_config, load_subscriptions, now_secs, random_hex, validate_bot_name,
+    visible_text,
+};
 
 const DEFAULT_WAIT: u64 = 120;
 const MAX_WAIT: u64 = 600;
@@ -117,6 +121,9 @@ async fn ask(home: &Path, args: &Value, session: Option<&str>) -> anyhow::Result
     let wait = args.get("wait_seconds").and_then(Value::as_u64).unwrap_or(DEFAULT_WAIT).min(MAX_WAIT);
     let cfg = load_config(home)?;
     let bot = cfg.bots.get(&name).ok_or_else(|| anyhow!("There is no bot named '{name}'."))?;
+    if let Some(session) = session {
+        allowed(home, &cfg, bot, session)?;
+    }
     let follow_up = args.get("follow_up").and_then(Value::as_bool).unwrap_or(false);
     let context = if follow_up { asks::conversation(home, &name, session) } else { None };
     let ask = asks::create(home, &name, message, session, context)?;
@@ -154,6 +161,30 @@ async fn ask(home: &Path, args: &Value, session: Option<&str>) -> anyhow::Result
     Ok(format!("No answer yet. {woke} The ask id is {}; read the answer later with bots_read.", ask.id))
 }
 
+fn allowed(home: &Path, cfg: &BotsConfig, bot: &BotRecord, session: &str) -> anyhow::Result<()> {
+    let title = &bot.display_name;
+    ensure!(
+        !serving(home, &bot.name, session)?,
+        "{title} asked for what you are doing now, so asking it back would go round in a circle. Answer with what you have."
+    );
+    let now = now_secs();
+    let mine: Vec<Ask> = asks::load(home).into_iter().filter(|a| a.by.as_deref() == Some(session)).collect();
+    let open = mine.iter().find(|a| a.bot == bot.name && a.status == AskStatus::Waiting);
+    if let Some(open) = open.filter(|a| bot.a2a_url.is_some() && now.saturating_sub(a.created_at) < 1800) {
+        return Err(anyhow!(
+            "{title} is still working on {}. Read its answer with bots_read before you ask again.",
+            open.id
+        ));
+    }
+    let limit = cfg.asks_per_day.unwrap_or(ASKS_PER_DAY);
+    let today = mine.iter().filter(|a| now.saturating_sub(a.created_at) < 86400).count();
+    ensure!(
+        today < limit,
+        "This chat has asked outside bots {today} times in the last day, which is the limit. The user can change it with `gray bots limit`."
+    );
+    Ok(())
+}
+
 fn read(home: &Path, args: &Value) -> anyhow::Result<String> {
     let bot = args.get("bot").and_then(Value::as_str).filter(|s| !s.is_empty());
     let id = args.get("id").and_then(Value::as_str).filter(|s| !s.is_empty());
@@ -176,7 +207,13 @@ fn read(home: &Path, args: &Value) -> anyhow::Result<String> {
             AskStatus::Cancelled => "cancelled",
             AskStatus::Failed => "failed",
         };
-        out.push_str(&format!("{} to {}, {state}. Question: {}\n", ask.id, ask.bot, visible_text(&ask.text)));
+        out.push_str(&format!(
+            "{} from {} to {}, {state}. Question: {}\n",
+            ask.id,
+            ask.asker(),
+            ask.bot,
+            visible_text(&ask.text)
+        ));
         if ask.status == AskStatus::Failed {
             out.push_str(&failed(ask)?);
         } else if ask.answer.is_some() {

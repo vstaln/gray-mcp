@@ -233,6 +233,14 @@ another bot, `gray bots add NAME` and then `gray bots reach NAME ADDRESS`, with
 answers, and `gray bots list` says which ones are online. Each question from a
 chat starts afresh unless Gray says it is a follow-up.
 
+**Passing work between bots.** A bot of your own, from the `mybots` plugin, asks
+an outside bot with the same `bots_ask`, and the outside bot is told which of
+your bots is asking. It can write back to that bot by name with the `to` field of
+`bot_send_message`; your bot gets it in its own chat after you approve it.
+`gray bots asks` and the Bots page show who asked whom for what. A bot cannot ask
+back the one it is working for, has one open question to a bot at a time, and may
+ask 20 times a day. `gray bots limit N` changes that.
+
 **Approving.** Every message a bot sends waits for you: `gray bots approvals`,
 then `gray bots approve ID` or `deny ID`, or the Bots page. There is no
 automatic approval. If your Gray gateway has an owner chat, you also get a
