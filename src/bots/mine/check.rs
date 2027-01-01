@@ -39,12 +39,13 @@ pub fn last(home: &Path, bot: &str) -> Option<Checked> {
 }
 
 pub fn rule(by: &Bot) -> String {
+    let by = &by.name;
     format!(
-        "\nAnother bot, {}, checks your work before the person sees it. When you have done your job, call {TOOL} with \
-         the whole answer you want to give and how you know it. If it passes, give that same answer. If not, fix \
-         what {} found and check again, at most three times. If it still does not pass, say in one line what {} \
-         objects to. Small talk and a question to the person need no check.",
-        by.name, by.name, by.name
+        "\nAnother bot, {by}, checks your work before the person sees it. When you have done your job, call {TOOL} with \
+         the whole answer you want to give and how you know it. It can take a few minutes, so give the command a \
+         timeout of 300 seconds and wait for what it says. If it passes, give that same answer. If not, fix what {by} \
+         found and check again, at most three times. If it still does not pass, or could not be checked, say so in \
+         one line, with what {by} objects to. Small talk and a question to the person need no check.",
     )
 }
 
