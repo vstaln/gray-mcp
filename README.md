@@ -184,6 +184,8 @@ comes first, and the sidebar counts them.
 
 ![Your own bots and bots of other apps](assets/bots.png)
 
+![The same in the dark](assets/bots-dark.png)
+
 ### Bots of your own
 
 **New bot** makes one, and so does asking Gray in any chat. A bot has a name, a job
