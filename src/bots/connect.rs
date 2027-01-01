@@ -6,9 +6,9 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, ensure};
 
 use crate::bots::a2a;
+use crate::bots::fixed;
 use crate::bots::presets::{self, Place, Preset};
 use crate::bots::service;
-use crate::bots::setup::detect_tailscale_host;
 use crate::bots::store::{
     BotRecord, BotsConfig, add_bot, bots_dir, load_config, now_secs, random_hex, rotate_bot, update_config,
     update_subscriptions, validate_bot_name, write_private,
@@ -18,7 +18,6 @@ use crate::bots::tunnel;
 
 const TIME_LIMIT: Duration = Duration::from_secs(90);
 const ADDRESS_LIMIT: Duration = Duration::from_secs(45);
-const FUNNEL_LIMIT: Duration = Duration::from_secs(10);
 const RELOAD_LIMIT: Duration = Duration::from_secs(8);
 const STEP_LIMIT: Duration = Duration::from_secs(30);
 
@@ -32,7 +31,7 @@ pub fn found(_home: &Path, preset: &Preset) -> Found {
     Found { installed, automatic: installed && !preset.connect.is_empty() }
 }
 
-fn on_path(program: &str) -> Option<PathBuf> {
+pub fn on_path(program: &str) -> Option<PathBuf> {
     std::env::split_paths(&std::env::var_os("PATH")?).map(|d| d.join(program)).find(|p| p.is_file())
 }
 
@@ -258,16 +257,12 @@ fn open_address(home: &Path) -> anyhow::Result<String> {
     if let Some(url) = load_config(home)?.address() {
         return Ok(url.to_string());
     }
-    let port = load_config(home)?.port.to_string();
-    let funnel = ["tailscale", "funnel", "--bg", &port].map(String::from);
-    if let Some(host) = detect_tailscale_host()
-        && run(home, &funnel, "", Instant::now() + FUNNEL_LIMIT).is_ok()
-    {
-        return Ok(format!("https://{host}"));
+    if let Some(url) = fixed::opened(load_config(home)?.port) {
+        return Ok(url);
     }
     ensure!(
         can_open_address(),
-        "Gray needs a public address for online bots. Install cloudflared and try again, or save an address of your own under Connection settings."
+        "Gray needs a public address for online bots. Turn on a fixed address under Connection settings, or install cloudflared and try again."
     );
     update_config(home, |cfg| {
         cfg.tunnel = true;
@@ -404,7 +399,7 @@ fn copy(text: &str) -> bool {
     })
 }
 
-fn open(url: &str) -> bool {
+pub fn open(url: &str) -> bool {
     ["xdg-open", "open", "wslview", "termux-open-url"].iter().any(|program| {
         on_path(program).is_some_and(|path| {
             Command::new(path).arg(url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().is_ok()

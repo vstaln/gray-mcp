@@ -185,10 +185,15 @@ bot that speaks MCP over HTTP works.
 the bot. A known name such as `hermes` or `dots` picks its setup steps;
 `--kind ID` picks them for a bot with another name. A bot on this computer
 connects to `http://127.0.0.1:7865/mcp`. An online bot needs a public https
-address. Connect opens one with `tailscale funnel` when Tailscale is running,
-otherwise with `cloudflared`. A cloudflared address closes with the bot
-server and changes each time it starts, and online bots must then be
-connected again. `gray bots url` saves an address of your own instead.
+address. Connect opens one with `cloudflared` after you agree, but that address
+closes with the bot server and changes each time it starts, and online bots must
+then be connected again.
+
+**An address that stays.** `gray bots url --tailscale`, or Turn on under Connection
+settings, opens one with Tailscale that stays the same after a restart. It is off
+until you turn it on, and needs Tailscale on this computer and an account there.
+Tailscale asks once to allow public addresses. `gray bots url --clear` closes it.
+`gray bots url ADDRESS` saves an address of your own instead.
 `gray bots setup NAME` shows the steps again.
 
 **Signing in.** When an online bot signs in, its browser page shows a number

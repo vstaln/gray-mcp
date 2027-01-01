@@ -3,6 +3,7 @@ use std::process::Command;
 
 use serde_json::Value;
 
+use crate::bots::fixed;
 use crate::bots::presets::{self, Place};
 use crate::bots::store::{BotRecord, BotsConfig, PAIRING_TTL_SECS};
 
@@ -20,8 +21,8 @@ pub fn effective_public_url(cfg: &BotsConfig) -> (String, bool) {
     if let Some(url) = cfg.address() {
         return (url.to_string(), true);
     }
-    if let Some(ts) = detect_tailscale_host() {
-        return (format!("https://{ts}"), true);
+    if let Some(url) = fixed::opened(cfg.port) {
+        return (url, true);
     }
     ("https://<your-public-https-host>".into(), false)
 }
