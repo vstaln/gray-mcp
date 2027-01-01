@@ -52,10 +52,12 @@ jobs:
       - name: Stage binary
         shell: bash
         run: |
-          mkdir -p "stage/${{ matrix.target }}"
           ext=""; [ "${{ runner.os }}" = "Windows" ] && ext=".exe"
-          cp "target/${{ matrix.target }}/release/gray-mcp$ext" "stage/${{ matrix.target }}/gray-mcp$ext"
-          chmod 755 "stage/${{ matrix.target }}/gray-mcp$ext"
+          for bin in gray-mcp gray-bots; do
+            mkdir -p "stage/$bin/${{ matrix.target }}"
+            cp "target/${{ matrix.target }}/release/$bin$ext" "stage/$bin/${{ matrix.target }}/$bin$ext"
+            chmod 755 "stage/$bin/${{ matrix.target }}/$bin$ext"
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: leg-${{ matrix.target }}
@@ -77,13 +79,16 @@ jobs:
         run: |
           version=${GITHUB_REF_NAME#v}
           mkdir -p dist
-          cp plugin.sh stage/plugin.sh
+          cp plugin.sh stage/gray-mcp/plugin.sh
+          cp plugin-bots.sh stage/gray-bots/plugin.sh
           find stage -type f -exec chmod 755 {} +
-          tar --owner=0 --group=0 --numeric-owner --mtime=@0 --sort=name -cf - \
-            -C stage plugin.sh \
-            aarch64-apple-darwin aarch64-unknown-linux-musl \
-            x86_64-apple-darwin x86_64-pc-windows-msvc x86_64-unknown-linux-musl \
-            | gzip -n -9 > "dist/gray-mcp-${version}.tar.gz"
+          for bin in gray-mcp gray-bots; do
+            tar --owner=0 --group=0 --numeric-owner --mtime=@0 --sort=name -cf - \
+              -C "stage/$bin" plugin.sh \
+              aarch64-apple-darwin aarch64-unknown-linux-musl \
+              x86_64-apple-darwin x86_64-pc-windows-msvc x86_64-unknown-linux-musl \
+              | gzip -n -9 > "dist/$bin-${version}.tar.gz"
+          done
           cd dist
-          shasum -a 256 "gray-mcp-${version}.tar.gz" > "gray-mcp-${version}.tar.gz.sha256"
+          for file in *.tar.gz; do shasum -a 256 "$file" > "$file.sha256"; done
           gh release create "$GITHUB_REF_NAME" ./* --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes

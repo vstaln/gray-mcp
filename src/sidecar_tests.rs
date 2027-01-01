@@ -100,8 +100,6 @@ async fn tool_call_unknown_tool_is_error() {
     let tools =
         handle(&json!({"id": 4, "method": "plugin/tools", "params": {}}), &hub, &io, Path::new("/tmp")).await.unwrap();
     // No servers connected → only the built-in tools.
-    let mut built_in = vec![crate::doctor::tool_def()];
-    built_in.extend(crate::bots::tools::defs());
-    built_in.extend(crate::bots::mine::tools::defs());
+    let built_in = vec![crate::doctor::tool_def()];
     assert_eq!(tools["tools"], json!(built_in));
 }

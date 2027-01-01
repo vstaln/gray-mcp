@@ -708,7 +708,7 @@ pub fn ensure_bot_session(home: &Path, session_id: &str, display_name: &str) -> 
     write_private(&title_path, display_name.as_bytes())?;
     let kept = dir.join(format!("{session_id}.standing"));
     if !kept.exists() {
-        write_private(&kept, br#"{"by":"mcp"}"#)?;
+        write_private(&kept, br#"{"by":"bots"}"#)?;
     }
     Ok(())
 }

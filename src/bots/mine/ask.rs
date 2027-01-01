@@ -36,7 +36,7 @@ fn design(ask: &str, before: &Look, stopped: &AtomicBool) -> anyhow::Result<Look
     std::fs::create_dir_all(&work)?;
     let mut command = keep::quiet(keep::program());
     command.args(["--bare", "--max-requests", "1", "--max-wall-secs", "150", "-p", "-"]).current_dir(&work);
-    command.env("GRAY_SESSION_ORIGIN", crate::PLUGIN_NAME);
+    command.env("GRAY_SESSION_ORIGIN", crate::bots::plugin::NAME);
     let ran = keep::run_until(command, Some(ask), Duration::from_secs(180), stopped);
     let _ = std::fs::remove_dir_all(&work);
     let ran = ran?;

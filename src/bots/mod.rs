@@ -11,6 +11,7 @@ pub mod mine;
 pub mod models;
 pub mod own;
 pub mod page;
+pub mod plugin;
 pub mod presets;
 pub mod service;
 pub mod setup;

@@ -3,7 +3,7 @@
   <img src="assets/modelcontextprotocol.svg" alt="modelcontextprotocol" width="96">
 </p>
 <h1 align="center">gray-mcp</h1>
-<p align="center">Model Context Protocol for gray, and the Bots page — one binary.</p>
+<p align="center">Two plugins for gray: Model Context Protocol, and Bots.</p>
 <p align="center">
   <a href="https://github.com/vstaln/gray-mcp/blob/main/LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-blue.svg"></a>
   <img alt="gray plugin" src="https://img.shields.io/badge/gray-plugin-7aa2f7.svg">
@@ -177,6 +177,18 @@ Claude Desktop / Cursor-style config:
 ```
 
 ## Bots
+
+Bots is a plugin of its own, called `bots`, built from this repository as the program
+`gray-bots`. It does not need the `mcp` plugin. Its release file is
+`gray-bots-<version>.tar.gz`.
+
+```sh
+cargo install --path . --locked --bin gray-bots
+gray plugin install ~/.cargo/bin/gray-bots
+```
+
+If you had Bots inside the `mcp` plugin, everything is still there once `bots` is
+installed: your bots, their chats, the connections and the always-on server.
 
 **Bots** in Gray's sidebar holds two kinds of bots on one wall: bots of your own, and
 bots of other apps, which carry the tag Outside. One that needs you is marked and
