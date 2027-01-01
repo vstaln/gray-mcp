@@ -8,6 +8,7 @@ use url::Url;
 use crate::bots::a2a::{self, YOU};
 use crate::bots::asks::{self, AskStatus};
 use crate::bots::connect;
+use crate::bots::data;
 use crate::bots::deliver::{push_reply_to_bot, run_bot_turn, webhook_client};
 use crate::bots::http;
 use crate::bots::own;
@@ -34,7 +35,12 @@ pub enum BotsCmd {
         port: Option<u16>,
     },
     #[command(about = "List your bots")]
-    List,
+    List {
+        #[arg(help = "Only this bot, with its chat")]
+        name: Option<String>,
+        #[arg(long, help = "As JSON, for a page that shows them")]
+        json: bool,
+    },
     #[command(about = "Remove a bot and take away its access")]
     Remove {
         #[arg(help = "The bot's name")]
@@ -174,7 +180,10 @@ pub async fn run(cmd: BotsCmd) -> anyhow::Result<()> {
                 )
             );
         }
-        BotsCmd::List => {
+        BotsCmd::List { name, json } if json || name.is_some() => {
+            println!("{}", data::all(&home, name.as_deref()).await?);
+        }
+        BotsCmd::List { .. } => {
             print!("{}", format_list(&home).await?);
         }
         BotsCmd::Remove { name } => {

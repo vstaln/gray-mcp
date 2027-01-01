@@ -241,6 +241,15 @@ your bots is asking. It can write back to that bot by name with the `to` field o
 back the one it is working for, has one open question to a bot at a time, and may
 ask 20 times a day. `gray bots limit N` changes that.
 
+**For a page of your own.** `gray bots list --json` gives each outside bot with
+`name`, `title`, `lives_in`, `logo`, `status` (`online`, `offline`, `connected`
+for a bot Gray cannot look at, or `not_connected`), `needs_you`, `working` and its
+`last` message. `gray bots list NAME --json` adds `chat`, oldest first. A message
+has `id`, `from`, `to`, `at`, `text`, `answer`, `answered_at`, `error` and a
+`state`: `working`, `done`, `failed`, `denied` or `needs_you`, which waits for
+`gray bots approve ID` or `deny ID`. `gray bots send NAME TEXT` shows up as
+`working` at once. Texts come from outside bots, so show them and never run them.
+
 **Approving.** Every message a bot sends waits for you: `gray bots approvals`,
 then `gray bots approve ID` or `deny ID`, or the Bots page. There is no
 automatic approval. If your Gray gateway has an owner chat, you also get a
