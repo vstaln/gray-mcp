@@ -13,6 +13,7 @@ use crate::bots::store::{
     visible_text,
 };
 use crate::bots::wait;
+use crate::bots::wake;
 
 const TEST_WAIT: u64 = 15 * 60;
 const CHECK_EVERY: u64 = 60;
@@ -180,8 +181,9 @@ pub fn setup(home: &Path, name: &str, checks_itself: bool) -> anyhow::Result<Val
     let after = if awaits_hook && before != Stage::Done { before } else { stage(home, &bot) };
     let own_checks = !wakes(home, &bot);
     let next = match after {
-        Stage::Done if bot.wait.is_some() && !wait::waiting(&bot) => {
-            "Setup is done, but you are not waiting for Gray right now, so it cannot wake you. Call bot_wait and end your turn.".into()
+        Stage::Done if !bot.checks_itself && !(wake::listens(home, &bot) && (bot.wait.is_none() || wait::waiting(&bot))) => {
+            let how = presets::of(home, &bot).map(|p| p.wake_tell).unwrap_or_default();
+            format!("Setup was done, but Gray cannot wake you right now. {how}").trim_end().to_string()
         }
         Stage::Done => "Setup is done. Gray sent you a test and you answered it. Nothing more is needed.".to_string(),
         Stage::WakeMissing => {

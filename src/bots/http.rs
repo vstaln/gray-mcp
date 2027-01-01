@@ -261,6 +261,7 @@ pub async fn serve(home: PathBuf, port: u16, public_url: Option<String>) -> anyh
     for bot in load_config(&home)?.bots.values() {
         ensure_bot_session(&home, &bot.session_id, &bot.display_name)?;
     }
+    let at_home = home.clone();
     let tunnel_home = public_url.is_none().then(|| home.clone());
     let state = Arc::new(ServerState {
         home,
@@ -289,6 +290,7 @@ pub async fn serve(home: PathBuf, port: u16, public_url: Option<String>) -> anyh
 
     let listener = tokio::net::TcpListener::bind(addr).await.with_context(|| format!("bind {addr}"))?;
     eprintln!("gray bots MCP server listening on http://{addr}/mcp (127.0.0.1 only)");
+    let waking = crate::bots::wake::keep(at_home);
     let address = async {
         match tunnel_home {
             Some(home) => crate::bots::tunnel::keep(home, port).await,
@@ -298,6 +300,7 @@ pub async fn serve(home: PathBuf, port: u16, public_url: Option<String>) -> anyh
     tokio::select! {
         served = async { axum::serve(listener, app).await } => served.context("serve bots HTTP server"),
         () = address => Ok(()),
+        () = waking => Ok(()),
         () = asked_to_stop() => Ok(()),
     }
 }
@@ -1215,6 +1218,7 @@ async fn handle_mcp_post(
         let _ = update_config(&st.home, |fresh| {
             if let Some(b) = fresh.bots.get_mut(&bot_name) {
                 b.last_seen_at = Some(now);
+                b.off = false;
             }
             Ok(())
         });
@@ -1684,7 +1688,14 @@ async fn handle_tools_call(
                 Ok(ask) => {
                     let home = st.home.clone();
                     tokio::spawn(async move { link::answered(&home, &ask).await });
-                    Ok(said("Your answer was delivered.".into()))
+                    let open = asks::load(&st.home)
+                        .iter()
+                        .filter(|a| a.bot == bot.name && a.status == AskStatus::Waiting)
+                        .count();
+                    Ok(said(match open {
+                        0 => "Your answer was delivered.".into(),
+                        n => format!("Your answer was delivered. Still waiting for you: {n}. Call bot_read_replies."),
+                    }))
                 }
                 Err(e) => Ok(tool_error(&e.to_string())),
             }

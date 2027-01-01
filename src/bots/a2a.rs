@@ -10,10 +10,12 @@ use crate::bots::asks::{self, Ask, AskStatus, MAX_ANSWER_BYTES};
 use crate::bots::deliver::{read_capped, webhook_client};
 use crate::bots::link;
 use crate::bots::presets;
+use crate::bots::service;
 use crate::bots::store::{BotRecord, load_config};
 
 pub const YOU: &str = "you";
 const RECAP: usize = 4;
+pub const OFFLINE: &str = "It is offline.";
 pub const REJECTED: &str = "It turned this down.";
 const LOOK_LIMIT: Duration = Duration::from_secs(2);
 const REPLY_LIMIT: Duration = Duration::from_secs(30 * 60);
@@ -58,11 +60,18 @@ pub async fn deliver(home: &Path, id: &str) -> anyhow::Result<()> {
         .iter()
         .find(|a| a.id == id && a.status == AskStatus::Waiting)
         .ok_or_else(|| anyhow!("There is no waiting question with that id."))?;
-    let bot = load_config(home)?.bots.remove(&ask.bot).ok_or_else(|| anyhow!("no bot named '{}'", ask.bot))?;
+    let mut cfg = load_config(home)?;
+    let port = cfg.port;
+    let bot = cfg.bots.remove(&ask.bot).ok_or_else(|| anyhow!("no bot named '{}'", ask.bot))?;
     let mut out = reach(home, &bot, &ask.id, &letter(home, &bot, ask), ask.context.as_deref()).await;
     let closed = out.as_ref().is_ok_and(|r| r.error.as_deref() == Some(REJECTED));
     if closed && ask.context.is_some() && ask.by.as_deref() == Some(YOU) {
         out = reach(home, &bot, &format!("{id}-2"), &recap(&all, ask), None).await;
+    }
+    let away = out.as_ref().is_err_and(|e| e.to_string().starts_with(OFFLINE));
+    let can_wait = ask.test.is_none() && ask.by.as_deref() != Some(YOU) && service::listening(port);
+    if away && can_wait {
+        return asks::hold(home, id, true);
     }
     asks::finish(home, id, out.unwrap_or_else(|e| Reply { error: Some(e.to_string()), ..Reply::default() }))?;
     let done = asks::load(home).into_iter().find(|a| a.id == id && a.status == AskStatus::Answered);
@@ -116,7 +125,7 @@ pub fn patience(bot: &BotRecord) -> Duration {
 async fn talk(bot: &BotRecord, id: &str, text: &str, context: Option<&str>) -> anyhow::Result<Reply> {
     let until = Instant::now() + REPLY_LIMIT;
     let base = bot.a2a_url.as_deref().ok_or_else(|| anyhow!("Gray has no address for it."))?;
-    let url = endpoint(base).await.map_err(|_| anyhow!("It is offline. Nothing answers at {base}."))?;
+    let url = endpoint(base).await.map_err(|_| anyhow!("{OFFLINE} Nothing answers at {base}."))?;
     let mut message = json!({"messageId": id, "role": "ROLE_USER", "parts": [{"text": text}]});
     if let Some(context) = context {
         message["contextId"] = json!(context);
