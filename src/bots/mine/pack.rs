@@ -169,7 +169,15 @@ fn private(text: &str) -> Option<&'static str> {
 }
 
 pub fn missing(home: &Path, needs: &[String]) -> Vec<String> {
-    let lock = keep::read(&home.join("plugins").join("lock.json")).unwrap_or_default();
-    let here = |n: &String| lock.get("plugins").is_some_and(|p| p[n]["enabled"] == true);
+    let dir = home.join("plugins");
+    let lock = keep::read(&dir.join("lock.json")).unwrap_or_default();
+    let on = lock.get("plugins").and_then(Value::as_object).into_iter().flatten().filter(|(_, p)| p["enabled"] == true);
+    let have: Vec<(&String, Vec<Value>)> = on
+        .map(|(name, _)| {
+            let manifest = keep::read(&dir.join(format!("{name}-manifest.json"))).unwrap_or_default();
+            (name, manifest.get("parts").and_then(Value::as_array).cloned().unwrap_or_default())
+        })
+        .collect();
+    let here = |n: &String| have.iter().any(|(name, parts)| *name == n || parts.iter().any(|p| p["name"] == json!(n)));
     needs.iter().filter(|n| !here(n)).cloned().collect()
 }
