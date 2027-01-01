@@ -2,6 +2,7 @@ pub mod a2a;
 pub mod asks;
 pub mod cli;
 pub mod connect;
+pub mod data;
 pub mod deliver;
 pub mod http;
 pub mod own;
