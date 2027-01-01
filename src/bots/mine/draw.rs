@@ -361,6 +361,7 @@ impl Wall {
             Some(out) if out.status == "not_connected" => facts.push(("Now", "not connected".to_string())),
             Some(out) => facts.push(("Now", out.status.clone())),
             None if bot.paused => facts.push(("Works", "paused".into())),
+            None if bot.held => facts.push(("Works", "again once you answer".into())),
             None if bot.when.is_empty() => {
                 facts.push(("Works", "when you ask".into()));
                 if !bot.wants.is_empty() {

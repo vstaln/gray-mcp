@@ -123,10 +123,14 @@ async fn answer(method: &str, params: &Value) -> Option<Value> {
             }
         }
         "agent/before_start" => {
-            let home = crate::gray_home().ok();
-            let brief = home.and_then(|home| mine::keep::brief(&home, session.unwrap_or_default()));
+            let (home, session) = (crate::gray_home().ok(), session.unwrap_or_default().to_string());
+            let said = tokio::task::spawn_blocking(move || {
+                let home = home?;
+                Some((mine::keep::brief(&home, &session)?, mine::wait::told(&home, &session)))
+            });
+            let (brief, waits) = said.await.ok().flatten().unzip();
             let rules = brief.as_ref().and_then(|_| deliver::asked_rules());
-            let text: Vec<String> = brief.into_iter().chain(rules).collect();
+            let text: Vec<String> = brief.into_iter().chain(rules).chain(waits.flatten()).collect();
             json!({"text": text.join("\n\n")})
         }
         "command/run" => {

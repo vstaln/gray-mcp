@@ -209,6 +209,11 @@ closed, as long as the gateway runs (`gray gateway install`). It stops for the d
 
 ![One bot and its chat](assets/one-bot.png)
 
+When a job ends in a question, the bot waits for you. Its next time only asks the same
+thing again and then the schedule stands still, so nothing buries the question and it
+spends nothing more. Tap an answer, or write one, and the bot goes on with that job
+from where it stopped and keeps its schedule again.
+
 **Change** shows the bot large, and sets how it looks: form, color, mark, top, foot and room, in concrete or in
 thread. Write what you want next to **Ask AI** to have it designed for you. The tools
 behind this are `bot_list`, `bot_guide`, `bot_make` and `bot_change`.
