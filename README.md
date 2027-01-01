@@ -213,7 +213,7 @@ is merged over the built-in one by `id`:
 for Hermes and OpenClaw, runs the bot's own setup commands. For an online bot
 it copies Gray's public address and opens the bot's website. A preset may add
 `program`, `before`, `connect` (lists of arguments, never a shell), `input`
-(what each `connect` command reads), `connect_wake`, `calls_in`, `open`,
+(what each `connect` command reads), `connect_wake`, `wake_input`, `a2a` (its usual address), `calls_in`, `open`,
 `hosts` (other sites the bot signs in from), `paste` (where the address goes)
 and `copy` (a line to copy in place of the steps), using `{url}`, `{token}`, `{name}`, `{secret}` and `{wake_url}`.
 
@@ -224,6 +224,14 @@ Answers are passed to the model as untrusted data and never start a turn.
 https or http on this computer, with `--token` for a Bearer header and
 `--secret` for an `X-Webhook-Signature-V2` signature of `X-Webhook-Timestamp`, a full
 stop and the body.
+
+**Talking directly.** Hermes, OpenClaw and any other bot that speaks
+[A2A](https://a2a-protocol.org) 1.0 get Gray's questions at once and their
+answers come back by themselves. `gray bots connect hermes` sets it up. For
+another bot, `gray bots add NAME` and then `gray bots reach NAME ADDRESS`, with
+`--token KEY` if it gave you one. `gray bots send NAME MESSAGE` prints what it
+answers, and `gray bots list` says which ones are online. Each question from a
+chat starts afresh unless Gray says it is a follow-up.
 
 **Approving.** Every message a bot sends waits for you: `gray bots approvals`,
 then `gray bots approve ID` or `deny ID`, or the Bots page. There is no

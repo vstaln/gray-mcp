@@ -117,7 +117,7 @@ pub async fn handle(req: &Value, hub: &Arc<Hub>, io: &Io, cwd: &Path) -> Option<
                     .map(PathBuf::from)
                     .unwrap_or_else(|| cwd.to_path_buf());
                 Some(crate::doctor::call(&args, &cwd).await)
-            } else if let Some(out) = crate::bots::tools::call(name, &args).await {
+            } else if let Some(out) = crate::bots::tools::call(name, &args, params["session"]["id"].as_str()).await {
                 Some(out)
             } else if name == crate::slim::SCHEMA_TOOL {
                 Some(hub.schema(&args))

@@ -3,6 +3,7 @@ use std::path::Path;
 use anyhow::{anyhow, ensure};
 use serde::{Deserialize, Serialize};
 
+use crate::bots::a2a::Reply;
 use crate::bots::store::{bots_dir, lock, now_secs, random_token, write_private};
 
 pub const MAX_ANSWER_BYTES: usize = 32 * 1024;
@@ -14,6 +15,7 @@ pub enum AskStatus {
     Waiting,
     Answered,
     Cancelled,
+    Failed,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -26,6 +28,12 @@ pub struct Ask {
     pub updated_at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 fn read(home: &Path) -> anyhow::Result<Vec<Ask>> {
@@ -52,7 +60,7 @@ fn update<T>(home: &Path, change: impl FnOnce(&mut Vec<Ask>) -> anyhow::Result<T
     Ok(out)
 }
 
-pub fn create(home: &Path, bot: &str, text: &str) -> anyhow::Result<Ask> {
+pub fn create(home: &Path, bot: &str, text: &str, by: Option<&str>, context: Option<String>) -> anyhow::Result<Ask> {
     let now = now_secs();
     let ask = Ask {
         id: random_token("ask_", 8)?,
@@ -62,6 +70,9 @@ pub fn create(home: &Path, bot: &str, text: &str) -> anyhow::Result<Ask> {
         created_at: now,
         updated_at: now,
         answer: None,
+        by: by.map(str::to_string),
+        context,
+        error: None,
     };
     update(home, |asks| {
         asks.push(ask.clone());
@@ -81,6 +92,24 @@ pub fn answer(home: &Path, bot: &str, id: &str, answer: &str) -> anyhow::Result<
         ask.answer = Some(answer.to_string());
         ask.updated_at = now_secs();
         Ok(ask.clone())
+    })
+}
+
+pub fn conversation(home: &Path, bot: &str, by: Option<&str>) -> Option<String> {
+    let all = load(home);
+    all.into_iter().rev().filter(|a| a.bot == bot && a.by.as_deref() == by).find_map(|a| a.context)
+}
+
+pub fn finish(home: &Path, id: &str, reply: Reply) -> anyhow::Result<()> {
+    update(home, |asks| {
+        if let Some(ask) = asks.iter_mut().find(|a| a.id == id && a.status == AskStatus::Waiting) {
+            ask.status = if reply.error.is_some() { AskStatus::Failed } else { AskStatus::Answered };
+            ask.answer = Some(reply.text).filter(|t| !t.is_empty());
+            ask.context = reply.context;
+            ask.error = reply.error;
+            ask.updated_at = now_secs();
+        }
+        Ok(())
     })
 }
 

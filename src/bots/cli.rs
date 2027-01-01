@@ -1,10 +1,12 @@
 use std::io::{IsTerminal, Write};
 use std::path::Path;
 
-use anyhow::{Context, anyhow, ensure};
+use anyhow::{Context, anyhow, bail, ensure};
 use clap::Subcommand;
 use url::Url;
 
+use crate::bots::a2a::{self, YOU};
+use crate::bots::asks::{self, AskStatus};
 use crate::bots::connect;
 use crate::bots::deliver::{push_reply_to_bot, run_bot_turn, webhook_client};
 use crate::bots::http;
@@ -71,6 +73,17 @@ pub enum BotsCmd {
         #[arg(long, help = "Stop waking this bot")]
         clear: bool,
     },
+    #[command(about = "Set the A2A address where Gray talks to a bot")]
+    Reach {
+        #[arg(help = "The bot's name")]
+        name: String,
+        #[arg(help = "Its address, for example http://127.0.0.1:9900")]
+        url: Option<String>,
+        #[arg(long, help = "The key it gave Gray")]
+        token: Option<String>,
+        #[arg(long, help = "Forget the address and the key")]
+        clear: bool,
+    },
     #[command(about = "Connect a bot in one step")]
     Connect {
         #[arg(help = "The bot's name, for example hermes")]
@@ -120,6 +133,8 @@ pub enum BotsCmd {
         #[arg(required = true, trailing_var_arg = true, help = "The message")]
         message: Vec<String>,
     },
+    #[command(about = "Carry one question to a bot", hide = true)]
+    Deliver { id: String },
     #[command(about = "Used by the Bots page", hide = true)]
     Page {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -151,7 +166,7 @@ pub async fn run(cmd: BotsCmd) -> anyhow::Result<()> {
             );
         }
         BotsCmd::List => {
-            print!("{}", format_list(&home)?);
+            print!("{}", format_list(&home).await?);
         }
         BotsCmd::Remove { name } => {
             let removed = remove_bot(&home, &name)?;
@@ -246,7 +261,29 @@ pub async fn run(cmd: BotsCmd) -> anyhow::Result<()> {
                 println!("Saved. Gray will now wake '{name}' when it has something for it.");
             }
         }
-        BotsCmd::Connect { name } => println!("{}", connect::connect(&home, &name)?),
+        BotsCmd::Reach { name, url, token, clear } => {
+            let name = validate_bot_name(&name)?;
+            if let Some(raw) = url.as_deref().filter(|_| !clear) {
+                webhook_client(raw).await?;
+            }
+            ensure!(clear || url.is_some(), "Give the address of the bot, or use --clear.");
+            let bot = update_config(&home, |cfg| {
+                let bot = cfg.bots.get_mut(&name).ok_or_else(|| anyhow!("no bot named '{name}'"))?;
+                bot.a2a_url = url.filter(|_| !clear);
+                bot.a2a_token = token.filter(|t| !clear && !t.is_empty());
+                Ok(bot.clone())
+            })?;
+            println!(
+                "{}",
+                match a2a::online(&bot).await {
+                    None => format!("Gray no longer talks to '{name}' directly."),
+                    Some(true) => format!("Saved. '{name}' is online."),
+                    Some(false) => "Saved, but no A2A bot answers there right now.".into(),
+                }
+            );
+        }
+        BotsCmd::Deliver { id } => a2a::deliver(&home, &id).await?,
+        BotsCmd::Connect { name } => println!("{}", connect::connect(&home, &name).await?),
         BotsCmd::Start => println!("{}", service::start(&home)?),
         BotsCmd::Stop => println!("{}", service::stop(&home)?),
         BotsCmd::Serve { port, public_url } => {
@@ -309,7 +346,7 @@ pub async fn run(cmd: BotsCmd) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub fn format_list(home: &Path) -> anyhow::Result<String> {
+pub async fn format_list(home: &Path) -> anyhow::Result<String> {
     let cfg = load_config(home)?;
     if cfg.bots.is_empty() {
         return Ok("No bots yet. Add one by name, for example `gray bots add hermes` or `gray bots add dots`.\n".into());
@@ -320,14 +357,16 @@ pub fn format_list(home: &Path) -> anyhow::Result<String> {
     let mut out = String::new();
     for bot in cfg.bots.values() {
         let pending = queue.requests.iter().filter(|r| r.bot == bot.name && r.status == RequestStatus::Pending).count();
-        let wake = if subs.items.values().any(|s| s.bot == bot.name && s.expires_at > now) {
+        let wake = if let Some(online) = a2a::online(bot).await {
+            if online { "is online" } else { "is offline right now" }
+        } else if subs.items.values().any(|s| s.bot == bot.name && s.expires_at > now) {
             "is told about new messages"
         } else if bot.webhook_url.is_some() {
             "is woken by Gray"
         } else {
             presets::wake_summary(home, bot)
         };
-        let seen = if bot.last_seen_at.is_some() { "has connected" } else { "has not connected yet" };
+        let seen = if bot.met() { "has connected" } else { "has not connected yet" };
         out.push_str(&format!(
             "{} ({}): {seen}, {wake}, {pending} waiting for approval.\n",
             bot.name,
@@ -439,7 +478,13 @@ pub async fn approve_request(home: &Path, request_id: &str) -> anyhow::Result<St
         Ok(())
     })?;
     let reply = outcome.map_err(|e| anyhow!("request {request_id} failed: {e}"))?;
-    let notes = push_reply_to_bot(home, &bot, &reply).await;
+    let notes = if bot.a2a_url.is_some() {
+        let said = format!("This is the answer to what you asked Gray:\n\n{text}\n\nAnswer:\n\n{reply}");
+        a2a::start(&asks::create(home, &bot.name, &said, None, None)?)?;
+        vec![format!("sent to {}", bot.display_name)]
+    } else {
+        push_reply_to_bot(home, &bot, &reply).await
+    };
     let push_note = if notes.is_empty() {
         format!("Reply stored in '{}' chat ({}).", bot.display_name, bot.session_id)
     } else {
@@ -494,6 +539,9 @@ pub async fn send_outbound_message(home: &Path, raw_name: &str, message: &str) -
     ensure!(!trimmed.is_empty(), "message must not be empty");
     let cfg = load_config(home)?;
     let bot = cfg.bots.get(&name).cloned().ok_or_else(|| anyhow!("no bot named '{name}'"))?;
+    if bot.a2a_url.is_some() {
+        return talk(home, &name, trimmed).await;
+    }
     ensure_bot_session(home, &bot.session_id, &bot.display_name)?;
     append_session_message(home, &bot.session_id, "assistant", trimmed)?;
     let notes = push_reply_to_bot(home, &bot, trimmed).await;
@@ -507,6 +555,24 @@ pub async fn send_outbound_message(home: &Path, raw_name: &str, message: &str) -
     }
 }
 
+async fn talk(home: &Path, name: &str, text: &str) -> anyhow::Result<String> {
+    let ask = asks::create(home, name, text, Some(YOU), asks::conversation(home, name, Some(YOU)))?;
+    a2a::start(&ask)?;
+    loop {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let now = asks::load(home).into_iter().find(|a| a.id == ask.id).ok_or_else(|| anyhow!("it was removed"))?;
+        let said = visible_text(now.answer.as_deref().unwrap_or_default());
+        match now.status {
+            AskStatus::Waiting => {}
+            AskStatus::Answered => return Ok(said),
+            _ => {
+                let why = now.error.unwrap_or_else(|| "It was cancelled.".into());
+                bail!("{}", format!("{why} {said}").trim_end())
+            }
+        }
+    }
+}
+
 pub async fn run_slash(argv: &[String]) -> String {
     let home = match crate::gray_home() {
         Ok(h) => h,
@@ -514,7 +580,7 @@ pub async fn run_slash(argv: &[String]) -> String {
     };
     let head = argv.first().map(String::as_str).unwrap_or("");
     let res: anyhow::Result<String> = match head {
-        "" | "list" => format_list(&home),
+        "" | "list" => format_list(&home).await,
         "approvals" => format_approvals(&home),
         "approve" => match argv.get(1) {
             Some(id) => approve_request(&home, id).await,
