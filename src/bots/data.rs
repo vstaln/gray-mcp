@@ -4,11 +4,11 @@ use serde_json::{Value, json};
 
 use crate::bots::a2a;
 use crate::bots::asks::{self, AskStatus};
+use crate::bots::link;
 use crate::bots::own;
 use crate::bots::presets;
 use crate::bots::service;
 use crate::bots::store::{BotRecord, RequestStatus, load_config, load_queue, visible_text};
-use crate::bots::trial::{self, TEST};
 
 const RECENT: usize = 50;
 
@@ -46,7 +46,7 @@ fn one(home: &Path, bot: &BotRecord, online: Option<bool>, full: bool) -> anyhow
         "needs_you": count("needs_you"),
         "working": count("working"),
         "last": chat.last(),
-        "test": trial::outcome(home, bot).map(|t| json!({"state": t.state, "text": t.text})),
+        "test": link::outcome(home, bot).map(|t| json!({"state": t.state, "text": t.text})),
     });
     if full {
         out["chat"] = json!(chat);
@@ -56,7 +56,7 @@ fn one(home: &Path, bot: &BotRecord, online: Option<bool>, full: bool) -> anyhow
 
 fn chat(home: &Path, bot: &BotRecord) -> anyhow::Result<Vec<Value>> {
     let mut found = Vec::new();
-    for a in asks::load(home).iter().filter(|a| a.bot == bot.name && a.by.as_deref().is_some_and(|by| by != TEST)) {
+    for a in asks::load(home).iter().filter(|a| a.bot == bot.name && (a.by.is_some() || a.friend.is_some())) {
         let state = match a.status {
             AskStatus::Waiting if bot.a2a_url.is_none() => "waiting",
             AskStatus::Waiting => "working",

@@ -61,6 +61,8 @@ pub struct Preset {
     pub paste: String,
     #[serde(default)]
     pub message: String,
+    #[serde(default)]
+    pub wake_tell: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_ready: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

@@ -272,9 +272,31 @@ A preset may add `program`, `before`, `connect` (lists of arguments, never a she
 `input` (what each `connect` command reads), `connect_wake`, `wake_input`, `turn_off`,
 `turn_off_input`, `a2a` (its usual address), `calls_in`, `message` (the setup message),
 `open`, `open_ready` (an address that fills in `{message}` or `{url}`), `hosts` (other
-sites the bot signs in from), `paste` (where the address goes) and `copy` (a line to
+sites the bot signs in from), `wake_tell` (what `gray_setup` tells it about being woken), `paste` (where the address goes) and `copy` (a line to
 copy in place of the steps), using `{url}`, `{token}`, `{name}`, `{secret}` and
 `{wake_url}`.
+
+**Setting up.** A connected bot calls `gray_setup`, which tells it what to do
+next until Gray can wake it. Gray then sends a test question, and the Bots page
+says Connected only after the bot has answered it. A bot can register its own
+public https webhook with `register_wake_webhook`. Muse uses
+`register_wake_check`, which gives it a hook script that asks
+`GET /mcp/check` once a minute whether anything is new. A bot that nothing can
+wake sets `checks_itself` and reads its messages on its own schedule. Gray
+sends no email, so bots that can only be woken by email check by themselves.
+
+**Linking bots.** Link on a bot's page lets two bots ask each other questions
+with `bot_ask_bot`, without your approval and at most 30 an hour for each bot.
+Bots you have not linked cannot see or reach each other.
+
+**Chatting with a bot.** A bot that has passed its test appears in the model
+list under "Your bots". Choose it and each message you type goes to that bot,
+whose answer appears as the reply. Gray sends only your own words, without its
+tool list or notes, and the bot keeps its own memory of the chat. It cannot
+use Gray's tools. Gray waits up to 30 minutes for each answer, and Stop
+withdraws the question. Chat titles and summaries are never sent to a bot.
+
+![Hermes as the model of a chat](assets/bot-as-model.png)
 
 **Asking.** In a session, Gray has `bots_list`, `bots_ask` and `bots_read`.
 The bot answers with `bot_answer`, and only for questions asked of it.

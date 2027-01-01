@@ -7,13 +7,13 @@ use anyhow::{anyhow, ensure};
 
 use crate::bots::a2a;
 use crate::bots::fixed;
+use crate::bots::link;
 use crate::bots::presets::{self, Place, Preset};
 use crate::bots::service;
 use crate::bots::store::{
     BotRecord, BotsConfig, add_bot, bots_dir, load_config, now_secs, random_hex, rotate_bot, update_config,
     update_subscriptions, validate_bot_name, write_private,
 };
-use crate::bots::trial;
 use crate::bots::tunnel;
 
 const TIME_LIMIT: Duration = Duration::from_secs(90);
@@ -120,7 +120,7 @@ pub async fn connect(home: &Path, raw_name: &str) -> anyhow::Result<String> {
         return Ok(format!("Gray is set up in {title}.{asleep}"));
     }
     Ok(if load_config(home)?.bots.get(&name).is_some_and(BotRecord::met) {
-        let testing = trial::start(home, &name).await.unwrap_or(false);
+        let testing = link::test(home, &name).await.unwrap_or(false);
         let testing = if testing { " Gray is testing both ways now." } else { "" };
         format!("{title} is connected.{testing}{wake_note}{}", preset.after)
     } else {
@@ -298,10 +298,10 @@ fn hand_over(
             bot.off = false;
             bot.last_seen_at = None;
             bot.oauth_tokens.clear();
+            bot.unprove();
         }
         Ok(())
     })?;
-    trial::prepare(home, name)?;
     let message = preset.message.replace("{url}", url);
     let by_message = !message.is_empty();
     let text = if by_message { message.as_str() } else { url };
@@ -349,7 +349,7 @@ pub fn turn_off(home: &Path, raw_name: &str) -> anyhow::Result<String> {
             bot.webhook_token = None;
             bot.webhook_secret = None;
             bot.asked_at = None;
-            bot.tested_at = None;
+            bot.unprove();
             bot.off = true;
         }
         Ok(())

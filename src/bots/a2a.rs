@@ -7,6 +7,7 @@ use url::Url;
 
 use crate::bots::asks::{self, Ask, AskStatus, MAX_ANSWER_BYTES};
 use crate::bots::deliver::{read_capped, webhook_client};
+use crate::bots::link;
 use crate::bots::store::{BotRecord, load_config};
 
 pub const YOU: &str = "you";
@@ -56,16 +57,25 @@ pub async fn deliver(home: &Path, id: &str) -> anyhow::Result<()> {
         .find(|a| a.id == id && a.status == AskStatus::Waiting)
         .ok_or_else(|| anyhow!("There is no waiting question with that id."))?;
     let bot = load_config(home)?.bots.remove(&ask.bot).ok_or_else(|| anyhow!("no bot named '{}'", ask.bot))?;
-    let mut out = talk(&bot, &ask.id, &letter(&bot, ask), ask.context.as_deref()).await;
+    let mut out = talk(&bot, &ask.id, &letter(home, &bot, ask), ask.context.as_deref()).await;
     let closed = out.as_ref().is_ok_and(|r| r.error.as_deref() == Some(REJECTED));
     if closed && ask.context.is_some() && ask.by.as_deref() == Some(YOU) {
         out = talk(&bot, &format!("{id}-2"), &recap(&all, ask), None).await;
     }
-    asks::finish(home, id, out.unwrap_or_else(|e| Reply { error: Some(e.to_string()), ..Reply::default() }))
+    asks::finish(home, id, out.unwrap_or_else(|e| Reply { error: Some(e.to_string()), ..Reply::default() }))?;
+    let done = asks::load(home).into_iter().find(|a| a.id == id && a.status == AskStatus::Answered);
+    match done {
+        Some(ask) if ask.test.is_some() => link::passed(home, &ask.bot),
+        Some(ask) => {
+            link::answered(home, &ask).await;
+            Ok(())
+        }
+        None => Ok(()),
+    }
 }
 
-fn letter(bot: &BotRecord, ask: &Ask) -> String {
-    let Some(from) = &ask.from else { return ask.text.clone() };
+fn letter(home: &Path, bot: &BotRecord, ask: &Ask) -> String {
+    let Some(from) = &ask.from else { return link::worded(home, ask) };
     let back = match bot.last_seen_at {
         Some(_) => format!(" To write to it later, use bot_send_message with to: \"{from}\"."),
         None => String::new(),

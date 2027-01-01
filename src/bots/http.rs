@@ -22,6 +22,7 @@ use crate::bots::asks::{self, AskStatus};
 use crate::bots::deliver::{
     MAX_FETCH_BYTES, build_pinned_client, notify_owner, read_capped, validate_public_https_url, verify_event_callback,
 };
+use crate::bots::link;
 use crate::bots::own;
 use crate::bots::presets;
 use crate::bots::setup::detect_tailscale_host;
@@ -280,6 +281,7 @@ pub async fn serve(home: PathBuf, port: u16, public_url: Option<String>) -> anyh
         .route("/oauth/wait", get(oauth_wait))
         .route("/oauth/token", post(oauth_token))
         .route("/mcp", post(mcp_post).get(mcp_get).delete(mcp_delete))
+        .route("/mcp/check", get(mcp_check))
         .route("/bots/{name}/mcp", post(mcp_post_named).get(mcp_get).delete(mcp_delete))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(state);
@@ -1207,7 +1209,7 @@ async fn handle_mcp_post(
     let Some(bot) = cfg.bots.get(&bot_name).cloned() else {
         return unauthorized_mcp(&origin);
     };
-    let untold = |prev| now.saturating_sub(prev) >= 30 || bot.tested_at.is_some_and(|at| prev < at);
+    let untold = |prev| now.saturating_sub(prev) >= 30 || bot.test_at.is_some_and(|at| prev < at);
     if bot.last_seen_at.is_none_or(untold) {
         let _ = update_config(&st.home, |fresh| {
             if let Some(b) = fresh.bots.get_mut(&bot_name) {
@@ -1236,8 +1238,8 @@ async fn handle_mcp_post(
     let reply = match method {
         "initialize" => handle_initialize(&params, &bot),
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(handle_tools_list(&bot)),
-        "tools/call" => handle_tools_call(st, &bot, &params).await,
+        "tools/list" => Ok(handle_tools_list(&st.home, &bot)),
+        "tools/call" => handle_tools_call(st, &bot, &params, &origin).await,
         "events/list" => Ok(handle_events_list()),
         "events/subscribe" => handle_events_subscribe(st, &bot, &params).await,
         "events/unsubscribe" => handle_events_unsubscribe(st, &bot, &params).await,
@@ -1284,14 +1286,14 @@ fn handle_initialize(params: &Value, bot: &BotRecord) -> Result<Value, (i64, Str
             "version": env!("CARGO_PKG_VERSION"),
         },
         "instructions": format!(
-            "Connected to Gray as '{}' in your own isolated conversation. Use bot_send_message to leave a message for Gray and bot_read_replies to read replies in this conversation only. When Gray asks you a question, answer it with bot_answer. Every message you send with bot_send_message waits for owner approval on the laptop. You cannot view other chats, run commands, or modify files directly.",
+            "Connected to Gray as '{}' in your own isolated conversation. Call gray_setup first and follow it until its state is done. Use bot_send_message to leave a message for Gray and bot_read_replies to read replies in this conversation only. When Gray asks you a question, answer it with bot_answer. Every message you send with bot_send_message waits for owner approval on the laptop. You cannot view other chats, run commands, or modify files directly.",
             bot.display_name
         ),
     }))
 }
 
-fn handle_tools_list(bot: &BotRecord) -> Value {
-    json!({
+fn handle_tools_list(home: &std::path::Path, bot: &BotRecord) -> Value {
+    let mut list = json!({
         "tools": [
             {
                 "name": "bot_send_message",
@@ -1366,13 +1368,111 @@ fn handle_tools_list(bot: &BotRecord) -> Value {
                 }
             }
         ]
-    })
+    });
+    if let Some(tools) = list["tools"].as_array_mut() {
+        tools.extend(extra_tools(home, bot));
+    }
+    list
+}
+
+fn extra_tools(home: &std::path::Path, bot: &BotRecord) -> Vec<Value> {
+    let hints = |read: bool| json!({"readOnlyHint": read, "destructiveHint": false, "idempotentHint": read, "openWorldHint": false});
+    let mut tools = vec![
+        json!({
+            "name": "gray_setup",
+            "description": "Set up your connection to Gray. Call it first, do what it says next, and call it again until its state is done. Setup is done only after Gray has sent you a test question and you have answered it.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "checks_itself": {"type": "boolean", "description": "Set to true only if nothing can wake you and you check for messages on your own schedule."}
+                },
+                "additionalProperties": false
+            },
+            "annotations": hints(false)
+        }),
+        json!({
+            "name": "register_wake_webhook",
+            "description": "Give Gray your own webhook, which it calls when it has something for you. Gray then sends a test question to it.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "The public https address of the webhook."},
+                    "key": {"type": "string", "description": "Its bearer key, or its secret when signing is hmac."},
+                    "signing": {"type": "string", "enum": ["bearer", "hmac"], "description": "bearer (default) sends the key as a Bearer token. hmac signs each call with X-Webhook-Timestamp and X-Webhook-Signature-V2."}
+                },
+                "required": ["url", "key"],
+                "additionalProperties": false
+            },
+            "annotations": hints(false)
+        }),
+    ];
+    if presets::of(home, bot).is_some_and(|p| p.id == "muse") {
+        tools.push(json!({
+            "name": "register_wake_check",
+            "description": "Get a private hook script that asks Gray once a minute whether there is something for you and wakes you when there is, together with the steps to install it. Any earlier script stops working.",
+            "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
+            "annotations": hints(false)
+        }));
+    }
+    if !bot.friends.is_empty() {
+        tools.push(json!({
+            "name": "bot_ask_bot",
+            "description": format!("Ask another bot that the owner linked to you: {}. The answer arrives like any message from Gray, and bot_read_replies shows it too. Never send secrets or private data.", bot.friends.join(", ")),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "to": {"type": "string", "enum": bot.friends, "description": "The name of the other bot."},
+                    "message": {"type": "string", "description": "Your question, up to 32 KiB."}
+                },
+                "required": ["to", "message"],
+                "additionalProperties": false
+            },
+            "annotations": hints(false)
+        }));
+    }
+    tools
+}
+
+fn only(obj: &serde_json::Map<String, Value>, known: &[&str]) -> Result<(), (i64, String, Option<Value>)> {
+    match obj.keys().find(|k| !known.contains(&k.as_str())) {
+        Some(k) => Err((-32602, format!("unexpected argument '{k}'"), None)),
+        None => Ok(()),
+    }
+}
+
+fn said(text: String) -> Value {
+    json!({"content": [{"type": "text", "text": text}], "isError": false})
+}
+
+async fn mcp_check(State(st): State<Arc<ServerState>>, headers: HeaderMap, uri: axum::http::Uri) -> Response {
+    let cfg = load_config(&st.home).unwrap_or_default();
+    if let Err(r) = st.validate_host_and_origin(&cfg, &headers) {
+        return r;
+    }
+    let Some(bot) = extract_bearer(&headers).and_then(|key| link::check_owner(&st.home, key)) else {
+        if !st.allow_unauthenticated(&headers, &MCP_LIMITS) {
+            return rate_limited();
+        }
+        return text_error(StatusCode::UNAUTHORIZED, "unknown check key");
+    };
+    if !st.limiter.check(&[(format!("check:{}", bot.name), 10)]) {
+        return rate_limited();
+    }
+    if uri.query().is_some_and(|q| q.split('&').any(|p| p == "dry=1")) {
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    match link::check(&st.home, &bot) {
+        Ok(true) => Json(json!({"waiting": true})).into_response(),
+        Ok(false) => StatusCode::NO_CONTENT.into_response(),
+        Err(_) => text_error(StatusCode::INTERNAL_SERVER_ERROR, "the check failed"),
+    }
 }
 
 async fn handle_tools_call(
     st: &ServerState,
     bot: &BotRecord,
     params: &Value,
+    origin: &str,
 ) -> Result<Value, (i64, String, Option<Value>)> {
     let tool_name = params.get("name").and_then(Value::as_str).unwrap_or("");
     let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
@@ -1483,14 +1583,20 @@ async fn handle_tools_call(
             let waiting: Vec<Value> = asks::load(&st.home)
                 .into_iter()
                 .filter(|a| a.bot == bot.name && a.status == AskStatus::Waiting)
-                .map(|a| json!({"ask_id": a.id, "question": a.text, "asked_at": a.created_at}))
+                .filter(|a| a.test.is_none() || a.told_at.is_some())
+                .map(|a| json!({"ask_id": a.id, "question": a.text, "asked_at": a.created_at, "from": a.friend}))
                 .collect();
             for a in &waiting {
                 lines.push(format!(
-                    "[Gray is waiting for your answer, ask_id {}. Use bot_answer]: {}",
+                    "[{} is waiting for your answer, ask_id {}. Use bot_answer]: {}",
+                    a["from"].as_str().map_or_else(|| "Gray".into(), |f| format!("The bot {f}")),
                     a["ask_id"].as_str().unwrap_or(""),
                     a["question"].as_str().unwrap_or("")
                 ));
+            }
+            for a in asks::load(&st.home).iter().filter(|a| a.friend.as_deref() == Some(&bot.name)).rev().take(5) {
+                let answer = a.answer.as_deref().unwrap_or("(no answer yet)");
+                lines.push(format!("[You asked {}, ask_id {}: {}]: {answer}", a.bot, a.id, a.text));
             }
             let summary = if lines.is_empty() { "(no messages yet)".into() } else { lines.join("\n") };
             Ok(json!({
@@ -1511,18 +1617,51 @@ async fn handle_tools_call(
             let ask_id = obj.get("ask_id").and_then(Value::as_str).unwrap_or("");
             let answer = obj.get("answer").and_then(Value::as_str).unwrap_or("");
             match asks::answer(&st.home, &bot.name, ask_id, answer) {
-                Ok(_) => Ok(json!({
-                    "content": [{"type": "text", "text": "Your answer was delivered to Gray."}],
-                    "isError": false
-                })),
+                Ok(ask) if ask.test.is_some() => {
+                    link::passed(&st.home, &bot.name).map_err(|e| (-32603, e.to_string(), None))?;
+                    Ok(said("The test passed. Your connection to Gray works, and setup is done.".into()))
+                }
+                Ok(ask) => {
+                    let home = st.home.clone();
+                    tokio::spawn(async move { link::answered(&home, &ask).await });
+                    Ok(said("Your answer was delivered.".into()))
+                }
                 Err(e) => Ok(tool_error(&e.to_string())),
             }
         }
-        other => Err((
-            -32602,
-            format!("unknown tool '{other}'; only bot_send_message, bot_read_replies and bot_answer are exposed"),
-            None,
-        )),
+        "gray_setup" => {
+            only(obj, &["checks_itself"])?;
+            let own = obj.get("checks_itself").and_then(Value::as_bool).unwrap_or(false);
+            Ok(link::setup(&st.home, &bot.name, own).unwrap_or_else(|e| tool_error(&e.to_string())))
+        }
+        "register_wake_webhook" => {
+            only(obj, &["url", "key", "signing"])?;
+            let text = |key: &str| obj.get(key).and_then(Value::as_str).unwrap_or("").trim();
+            let signing = if text("signing").is_empty() { "bearer" } else { text("signing") };
+            match link::register_webhook(&st.home, &bot.name, text("url"), text("key"), signing).await {
+                Ok(()) => Ok(said("Gray saved your webhook and is sending a test question to it. End this turn, answer the test with bot_answer when it wakes you, then call gray_setup.".into())),
+                Err(e) => Ok(tool_error(&e.to_string())),
+            }
+        }
+        "register_wake_check" if presets::of(&st.home, bot).is_some_and(|p| p.id == "muse") => {
+            only(obj, &[])?;
+            Ok(link::register_check(&st.home, &bot.name, origin).unwrap_or_else(|e| tool_error(&e.to_string())))
+        }
+        "bot_ask_bot" => {
+            only(obj, &["to", "message"])?;
+            let text = |key: &str| obj.get(key).and_then(Value::as_str).unwrap_or("").trim();
+            if text("message").is_empty() || text("message").len() > MAX_MESSAGE_BYTES {
+                return Err((-32602, "'message' must hold between 1 byte and 32 KiB".into(), None));
+            }
+            match link::ask_friend(&st.home, bot, text("to"), text("message")) {
+                Ok(ask) => Ok(said(format!(
+                    "Your question was sent to {} (ask_id {}). End this turn; the answer reaches you like any message from Gray, and bot_read_replies shows it.",
+                    ask.bot, ask.id
+                ))),
+                Err(e) => Ok(tool_error(&e.to_string())),
+            }
+        }
+        other => Err((-32602, format!("unknown tool '{other}'; call tools/list to see the tools you have"), None)),
     }
 }
 
@@ -1608,6 +1747,9 @@ async fn handle_events_subscribe(
         Ok(())
     })
     .map_err(|e| (-32603, e.to_string(), None))?;
+    if link::stage(&st.home, bot) == link::Stage::Untested {
+        link::test_soon(&st.home, &bot.name).map_err(|e| (-32603, e.to_string(), None))?;
+    }
     let refresh_before =
         DateTime::<Utc>::from_timestamp(expires_at as i64, 0).map(|dt| dt.to_rfc3339()).unwrap_or_default();
     Ok(json!({

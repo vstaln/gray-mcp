@@ -39,7 +39,9 @@ impl Io {
 
     fn write(&self, frame: &Value) {
         let mut out = self.out.lock().unwrap_or_else(|e| e.into_inner());
-        if let Err(e) = writeln!(out, "{frame}").and_then(|_| out.flush()) {
+        if let Err(e) = writeln!(out, "{frame}").and_then(|_| out.flush())
+            && e.kind() != std::io::ErrorKind::BrokenPipe
+        {
             log::warn!("stdout write failed: {e}");
         }
     }
@@ -160,6 +162,11 @@ pub async fn handle(req: &Value, hub: &Arc<Hub>, io: &Io, cwd: &Path) -> Option<
                 Some("--pick") => pick(argv.last().map(String::as_str).unwrap_or(""), hub, &cwd).await,
                 _ => json!({"text": command(&argv, hub, &cwd).await}),
             })
+        }
+        "plugin/init" => Some(json!({})),
+        _ if method.starts_with("provider/") => {
+            let done = crate::bots::models::handle(method, &params).await;
+            Some(done.unwrap_or_else(|e| json!({"error": {"code": "unavailable", "message": e.to_string()}})))
         }
         "plugin/shutdown" => None,
         _ => {

@@ -6,7 +6,6 @@ use serde::{Deserialize, Serialize};
 use crate::bots::a2a::{Reply, YOU};
 use crate::bots::own;
 use crate::bots::store::{bots_dir, lock, now_secs, random_token, write_private};
-use crate::bots::trial::TEST;
 
 pub const MAX_ANSWER_BYTES: usize = 32 * 1024;
 const MAX_ASKS: usize = 200;
@@ -35,16 +34,22 @@ pub struct Ask {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub friend: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub told_at: Option<u64>,
 }
 
 impl Ask {
     pub fn asker(&self) -> &str {
-        match (&self.from, self.by.as_deref()) {
-            (Some(name), _) => name,
-            (None, Some(YOU)) => "You",
+        match (&self.from, &self.friend, self.by.as_deref()) {
+            (Some(name), ..) | (None, Some(name), _) => name,
+            (None, None, Some(YOU)) => "You",
             _ => "Gray",
         }
     }
@@ -75,8 +80,21 @@ fn update<T>(home: &Path, change: impl FnOnce(&mut Vec<Ask>) -> anyhow::Result<T
 }
 
 pub fn create(home: &Path, bot: &str, text: &str, by: Option<&str>, context: Option<String>) -> anyhow::Result<Ask> {
+    let from = by.and_then(|session| own::of_session(home, session)).map(|o| o.name);
+    add(home, bot, text, |ask| (ask.by, ask.from, ask.context) = (by.map(str::to_string), from, context))
+}
+
+pub fn create_test(home: &Path, bot: &str, text: &str, word: String) -> anyhow::Result<Ask> {
+    add(home, bot, text, |ask| ask.test = Some(word))
+}
+
+pub fn create_for(home: &Path, bot: &str, text: &str, friend: &str) -> anyhow::Result<Ask> {
+    add(home, bot, text, |ask| ask.friend = Some(friend.to_string()))
+}
+
+fn add(home: &Path, bot: &str, text: &str, fill: impl FnOnce(&mut Ask)) -> anyhow::Result<Ask> {
     let now = now_secs();
-    let ask = Ask {
+    let mut ask = Ask {
         id: random_token("ask_", 8)?,
         bot: bot.to_string(),
         text: text.to_string(),
@@ -84,11 +102,15 @@ pub fn create(home: &Path, bot: &str, text: &str, by: Option<&str>, context: Opt
         created_at: now,
         updated_at: now,
         answer: None,
-        by: by.map(str::to_string),
-        from: by.and_then(|session| own::of_session(home, session)).map(|o| o.name),
-        context,
+        by: None,
+        from: None,
+        friend: None,
+        context: None,
         error: None,
+        test: None,
+        told_at: None,
     };
+    fill(&mut ask);
     update(home, |asks| {
         asks.push(ask.clone());
         Ok(ask.clone())
@@ -103,6 +125,10 @@ pub fn answer(home: &Path, bot: &str, id: &str, answer: &str) -> anyhow::Result<
             .iter_mut()
             .find(|a| a.id == id && a.bot == bot && a.status == AskStatus::Waiting)
             .ok_or_else(|| anyhow!("You have no waiting question with that id."))?;
+        ensure!(
+            ask.test.as_deref().is_none_or(|word| answer.contains(word)),
+            "That is not the word the test asked for."
+        );
         ask.status = AskStatus::Answered;
         ask.answer = Some(answer.to_string());
         ask.updated_at = now_secs();
@@ -118,10 +144,13 @@ pub fn conversation(home: &Path, bot: &str, by: Option<&str>) -> Option<String> 
 pub fn finish(home: &Path, id: &str, reply: Reply) -> anyhow::Result<()> {
     update(home, |asks| {
         if let Some(ask) = asks.iter_mut().find(|a| a.id == id && a.status == AskStatus::Waiting) {
-            ask.status = if reply.error.is_some() { AskStatus::Failed } else { AskStatus::Answered };
+            let missed = ask.test.as_deref().is_some_and(|word| !reply.text.contains(word));
+            let wrong = missed.then(|| "It did not give the word that Gray asked for.".to_string());
+            let error = reply.error.or(wrong);
+            ask.status = if error.is_some() { AskStatus::Failed } else { AskStatus::Answered };
             ask.answer = Some(reply.text).filter(|t| !t.is_empty());
             ask.context = reply.context;
-            ask.error = reply.error;
+            ask.error = error;
             ask.updated_at = now_secs();
         }
         Ok(())
@@ -140,16 +169,28 @@ pub fn cancel(home: &Path, id: &str) -> anyhow::Result<Ask> {
     })
 }
 
-pub fn forget_test(home: &Path, bot: &str) -> anyhow::Result<()> {
+pub fn cancel_where(home: &Path, which: impl Fn(&Ask) -> bool) -> anyhow::Result<()> {
     update(home, |asks| {
-        asks.retain(|a| a.bot != bot || a.by.as_deref() != Some(TEST));
+        for ask in asks.iter_mut().filter(|a| a.status == AskStatus::Waiting && which(a)) {
+            ask.status = AskStatus::Cancelled;
+            ask.updated_at = now_secs();
+        }
+        Ok(())
+    })
+}
+
+pub fn told(home: &Path, which: impl Fn(&Ask) -> bool) -> anyhow::Result<()> {
+    update(home, |asks| {
+        for ask in asks.iter_mut().filter(|a| a.status == AskStatus::Waiting && a.told_at.is_none() && which(a)) {
+            ask.told_at = Some(now_secs());
+        }
         Ok(())
     })
 }
 
 pub fn forget(home: &Path, bot: &str) -> anyhow::Result<()> {
     update(home, |asks| {
-        asks.retain(|a| a.bot != bot);
+        asks.retain(|a| a.bot != bot && a.friend.as_deref() != Some(bot));
         Ok(())
     })
 }

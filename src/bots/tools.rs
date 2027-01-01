@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use crate::bots::a2a;
 use crate::bots::asks::{self, Ask, AskStatus};
 use crate::bots::cli::serving;
-use crate::bots::deliver::push_reply_to_bot;
+use crate::bots::link;
 use crate::bots::presets;
 use crate::bots::store::{
     ASKS_PER_DAY, BotRecord, BotsConfig, load_config, load_subscriptions, now_secs, random_hex, validate_bot_name,
@@ -89,16 +89,19 @@ async fn list(home: &Path) -> anyhow::Result<String> {
             "Gray tells it about new messages"
         } else if bot.webhook_url.is_some() {
             "Gray calls its wake address"
+        } else if link::checking(bot) {
+            "it asks Gray for news about once a minute"
         } else {
             "it is not woken and checks for messages itself"
         };
         let seen = bot.last_seen_at.map_or_else(|| "never".into(), |t| ago(t, now));
         let open = all.iter().filter(|a| a.bot == bot.name && a.status == AskStatus::Waiting).count();
         out.push_str(&format!(
-            "{}: {}; connected: {}; last seen: {seen}; {woken}; open asks: {open}\n",
+            "{}: {}; connected: {}; answered a test: {}; last seen: {seen}; {woken}; open asks: {open}\n",
             bot.name,
             presets::label(home, bot),
             if bot.met() { "yes" } else { "no" },
+            if bot.tested_at.is_some() { "yes" } else { "no" },
         ));
     }
     Ok(out)
@@ -129,14 +132,7 @@ async fn ask(home: &Path, args: &Value, session: Option<&str>) -> anyhow::Result
     let ask = asks::create(home, &name, message, session, context)?;
     let deadline = Instant::now() + Duration::from_secs(wait);
     let direct = bot.a2a_url.is_some();
-    if direct {
-        a2a::start(&ask)?;
-    }
-    let push = format!(
-        "Gray has a question for you (ask_id {}):\n\n{message}\n\nAnswer it with the bot_answer tool on the Gray server.",
-        ask.id
-    );
-    let notes = if direct { Vec::new() } else { push_reply_to_bot(home, bot, &push).await };
+    let notes = link::deliver(home, bot, &ask).await;
     loop {
         let Some(current) = asks::load(home).into_iter().find(|a| a.id == ask.id) else {
             return Err(anyhow!("The question {} was removed before it was answered.", ask.id));
@@ -153,6 +149,8 @@ async fn ask(home: &Path, args: &Value, session: Option<&str>) -> anyhow::Result
         "The bot is working on it."
     } else if notes.iter().any(|n| n.starts_with("delivered")) {
         "Gray told the bot about it."
+    } else if notes.iter().any(|n| n.starts_with("waiting")) {
+        "The bot asks Gray for news about once a minute, so it will see the question soon."
     } else if notes.is_empty() {
         "Gray cannot wake this bot, so it will see the question when it next checks."
     } else {

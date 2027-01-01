@@ -639,6 +639,7 @@ dependencies = [
  "clap",
  "flate2",
  "form_urlencoded",
+ "futures",
  "getrandom 0.2.17",
  "hmac",
  "log",
