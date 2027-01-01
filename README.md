@@ -296,7 +296,10 @@ says Connected only after the bot has answered it. A bot can register its own
 public https webhook with `register_wake_webhook`. Muse uses
 `register_wake_check`, which gives it a hook script that asks
 `GET /mcp/check` once a minute whether anything is new. A bot that nothing can
-wake sets `checks_itself` and reads its messages on its own schedule. Gray
+wake sets `checks_itself` and reads its messages on its own schedule. Nothing
+outside can start Claude Duet, so it answers when it checks in. A Claude scheduled
+task with an API trigger can answer right away in its place: its page shows how,
+and Gray wakes it with the address and key that the task gives you. Gray
 sends no email, so bots that can only be woken by email check by themselves.
 
 **Linking bots.** Link on a bot's page lets two bots ask each other questions

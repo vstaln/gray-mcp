@@ -858,7 +858,10 @@ fn reach_section(home: &Path, bot: &BotRecord, preset: &Preset) -> Value {
     if bot.a2a_url.is_some() {
         return json!({"id": "reach", "title": format!("How Gray reaches {title}"), "text": "Gray talks to it directly and gets its answers back.", "actions": []});
     }
-    let mut text = if bot.webhook_url.is_some() {
+    let task = bot.webhook_url.as_deref().is_some_and(|u| u.contains("/v1/claude_code/routines/"));
+    let mut text = if task {
+        format!("Gray starts a Claude scheduled task as soon as there is a message, and it answers for {title}.")
+    } else if bot.webhook_url.is_some() {
         format!("Gray wakes {title} as soon as there is a message for it.")
     } else if bot.check_hash.is_some() {
         match link::checking(bot) {
@@ -872,7 +875,7 @@ fn reach_section(home: &Path, bot: &BotRecord, preset: &Preset) -> Value {
             Wake::Events => {
                 format!("{checks} Once it subscribes to messages from Gray, it hears about them right away.")
             }
-            Wake::Webhook if !preset.wake_steps.is_empty() => format!("{checks} Gray can also wake it."),
+            Wake::Webhook if !preset.wake_steps.is_empty() => format!("{checks} There is also a faster way."),
             Wake::Webhook => checks,
             Wake::Checks => format!("{checks} Gray cannot wake it, so an answer can take a while."),
         }

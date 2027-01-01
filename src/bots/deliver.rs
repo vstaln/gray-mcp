@@ -16,6 +16,7 @@ use crate::bots::store::{
 };
 
 const TURN_TIMEOUT: Duration = Duration::from_secs(600);
+const CLAUDE_TASKS: &str = "experimental-cc-routine-2026-04-01";
 const WEBHOOK_TIMEOUT: Duration = Duration::from_secs(15);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 pub const MAX_FETCH_BYTES: usize = 16 * 1024;
@@ -316,6 +317,7 @@ pub async fn webhook_client(raw: &str) -> anyhow::Result<(Url, reqwest::Client)>
 
 async fn deliver_webhook(webhook_url: &str, bot: &BotRecord, reply_text: &str) -> anyhow::Result<()> {
     let (url, client) = webhook_client(webhook_url).await?;
+    let claude = url.path().starts_with("/v1/claude_code/routines/");
     let body = serde_json::to_string(&json!({
         "source": "gray",
         "bot": bot.name,
@@ -323,8 +325,12 @@ async fn deliver_webhook(webhook_url: &str, bot: &BotRecord, reply_text: &str) -
         "message": reply_text,
         "timestamp": Utc::now().to_rfc3339(),
     }))?;
+    let body = if claude { json!({"text": reply_text}).to_string() } else { body };
     let key = random_token("wake_", 16)?;
     let mut req = client.post(url).header("Content-Type", "application/json").header("Idempotency-Key", key);
+    if claude {
+        req = req.header("anthropic-version", "2023-06-01").header("anthropic-beta", CLAUDE_TASKS);
+    }
     if let Some(tok) = bot.webhook_token.as_deref().filter(|t| !t.is_empty()) {
         req = req.header("Authorization", format!("Bearer {tok}"));
     }
@@ -336,7 +342,7 @@ async fn deliver_webhook(webhook_url: &str, bot: &BotRecord, reply_text: &str) -
             .header("X-Webhook-Timestamp", sent_at);
     }
     let req = req.body(body);
-    let retry = req.try_clone();
+    let retry = req.try_clone().filter(|_| !claude);
     let mut sent = req.send().await;
     if sent.as_ref().map_or(true, |r| r.status().is_server_error())
         && let Some(retry) = retry
