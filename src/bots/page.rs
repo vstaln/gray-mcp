@@ -757,6 +757,15 @@ fn connect_section(home: &Path, cfg: &BotsConfig, bot: &BotRecord, preset: &Pres
             "actions": actions,
         });
     }
+    if preset.service.is_some() {
+        let text = match bot.signed_in() {
+            true => format!("{title} is connected, but it needs Gray's public address to reach it."),
+            false => format!(
+                "Not needed for asking {title}. With it, {title} can also ask Gray and your own bots, and you approve each message. It needs a public address, which Connection settings on the Bots page can turn on."
+            ),
+        };
+        return json!({"id": "connect", "title": format!("Let {title} write to Gray too"), "text": text, "actions": [set_address("Set my own address", false)]});
+    }
     let mut steps = Vec::new();
     if !running {
         steps.push("Press Turn connections on, above.".to_string());
