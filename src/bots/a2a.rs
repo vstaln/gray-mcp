@@ -5,14 +5,16 @@ use anyhow::{anyhow, bail, ensure};
 use serde_json::{Value, json};
 use url::Url;
 
+use crate::bots::api;
 use crate::bots::asks::{self, Ask, AskStatus, MAX_ANSWER_BYTES};
 use crate::bots::deliver::{read_capped, webhook_client};
 use crate::bots::link;
+use crate::bots::presets;
 use crate::bots::store::{BotRecord, load_config};
 
 pub const YOU: &str = "you";
 const RECAP: usize = 4;
-const REJECTED: &str = "It turned this down.";
+pub const REJECTED: &str = "It turned this down.";
 const LOOK_LIMIT: Duration = Duration::from_secs(2);
 const REPLY_LIMIT: Duration = Duration::from_secs(30 * 60);
 const MAX_REPLY_BYTES: usize = 1024 * 1024;
@@ -57,10 +59,10 @@ pub async fn deliver(home: &Path, id: &str) -> anyhow::Result<()> {
         .find(|a| a.id == id && a.status == AskStatus::Waiting)
         .ok_or_else(|| anyhow!("There is no waiting question with that id."))?;
     let bot = load_config(home)?.bots.remove(&ask.bot).ok_or_else(|| anyhow!("no bot named '{}'", ask.bot))?;
-    let mut out = talk(&bot, &ask.id, &letter(home, &bot, ask), ask.context.as_deref()).await;
+    let mut out = reach(home, &bot, &ask.id, &letter(home, &bot, ask), ask.context.as_deref()).await;
     let closed = out.as_ref().is_ok_and(|r| r.error.as_deref() == Some(REJECTED));
     if closed && ask.context.is_some() && ask.by.as_deref() == Some(YOU) {
-        out = talk(&bot, &format!("{id}-2"), &recap(&all, ask), None).await;
+        out = reach(home, &bot, &format!("{id}-2"), &recap(&all, ask), None).await;
     }
     asks::finish(home, id, out.unwrap_or_else(|e| Reply { error: Some(e.to_string()), ..Reply::default() }))?;
     let done = asks::load(home).into_iter().find(|a| a.id == id && a.status == AskStatus::Answered);
@@ -96,6 +98,19 @@ pub struct Reply {
     pub text: String,
     pub context: Option<String>,
     pub error: Option<String>,
+}
+
+async fn reach(home: &Path, bot: &BotRecord, id: &str, text: &str, context: Option<&str>) -> anyhow::Result<Reply> {
+    if bot.a2a_url.is_some() {
+        return talk(bot, id, text, context).await;
+    }
+    let preset = presets::of(home, bot).and_then(|p| p.service);
+    let service = preset.ok_or_else(|| anyhow!("Gray has no address for it."))?;
+    api::talk(bot, &service, text, context).await
+}
+
+pub fn patience(bot: &BotRecord) -> Duration {
+    if bot.a2a_url.is_some() { REPLY_LIMIT } else { api::PATIENCE }
 }
 
 async fn talk(bot: &BotRecord, id: &str, text: &str, context: Option<&str>) -> anyhow::Result<Reply> {

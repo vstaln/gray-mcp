@@ -58,7 +58,7 @@ fn chat(home: &Path, bot: &BotRecord) -> anyhow::Result<Vec<Value>> {
     let mut found = Vec::new();
     for a in asks::load(home).iter().filter(|a| a.bot == bot.name && (a.by.is_some() || a.friend.is_some())) {
         let state = match a.status {
-            AskStatus::Waiting if bot.a2a_url.is_none() => "waiting",
+            AskStatus::Waiting if !bot.direct() => "waiting",
             AskStatus::Waiting => "working",
             AskStatus::Answered => "done",
             AskStatus::Cancelled | AskStatus::Failed => "failed",

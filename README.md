@@ -307,7 +307,9 @@ A preset may add `program`, `before`, `connect` (lists of arguments, never a she
 `open`, `open_ready` (an address that fills in `{message}` or `{url}`), `hosts` (other
 sites the bot signs in from), `wake_tell` (what `gray_setup` tells it about being woken), `paste` (where the address goes) and `copy` (a line to
 copy in place of the steps), using `{url}`, `{token}`, `{name}`, `{secret}` and
-`{wake_url}`.
+`{wake_url}`. `service` says how Gray asks an online agent with a key: `speaks` (`devin`,
+`manus`, `jules` or `cursor`), `url`, `keys` (the page where keys are made), `steps`, and
+`account` when it also needs an organization ID.
 
 **Setting up.** A connected bot calls `gray_setup`, which tells it what to do
 next until Gray can wake it. Gray then sends a test question, and the Bots page
@@ -340,6 +342,16 @@ https or http on this computer, with `--token` for a Bearer header and
 stop and the body.
 
 ![What a bot of another app asked and got](assets/outside-bot.png)
+
+**Online agents with your key.** Devin, Manus, Jules and Grok Build cloud agents
+have no address for Gray to talk to, but each has an official API. `gray bots add
+devin`, then `gray bots key devin`, or Add its key on the Bots page, saves a key that
+you made there. Gray checks it, asks the agent with it and gets its answers back. No
+public address is needed, and the key goes only to that service. Each new question
+starts a session on your own plan, so a test does too; a Devin session stops at 5
+units. Gray waits up to 3 hours for an answer. Devin, Manus and Grok Build can also
+write to Gray once they are connected like other online bots. Jules cannot. `gray
+bots key NAME --clear` forgets the key.
 
 **Talking directly.** Hermes, OpenClaw and any other bot that speaks
 [A2A](https://a2a-protocol.org) 1.0 get Gray's questions at once and their
