@@ -190,9 +190,10 @@ gray plugin install ~/.cargo/bin/gray-bots
 If you had Bots inside the `mcp` plugin, everything is still there once `bots` is
 installed: your bots, their chats, the connections and the always-on server.
 
-**Bots** in Gray's sidebar holds two kinds of bots on one wall: bots of your own, and
-bots of other apps, which carry the tag Outside. One that needs you is marked and
-comes first, and the sidebar counts them.
+**Bots** in Gray's sidebar lists two kinds of bots together: bots of your own, and bots
+of other apps. Each has its picture, its last message and the time. The ones that need
+you come first, and the sidebar says how many they are, like `2 need you`. Press a bot
+and its chat opens next to the list.
 
 ![Your own bots and bots of other apps](assets/bots.png)
 
@@ -208,7 +209,7 @@ closed, as long as the gateway runs (`gray gateway install`). It stops for the d
 
 ![One bot and its chat](assets/one-bot.png)
 
-**Change** sets how it looks: form, color, mark, top, foot and room, in concrete or in
+**Change** shows the bot large, and sets how it looks: form, color, mark, top, foot and room, in concrete or in
 thread. Write what you want next to **Ask AI** to have it designed for you. The tools
 behind this are `bot_list`, `bot_guide`, `bot_make` and `bot_change`.
 
@@ -237,13 +238,13 @@ Your bots are in `~/.gray/mybots`, one folder each, and a bot you remove is kept
 `~/.gray/mybots/.removed`. Bots from the older `mybots` plugin show up here by
 themselves. The page then offers to remove that plugin, which leaves the bots alone.
 
-The wall needs a Gray whose live pages can hold a chat. On an older one the Bots page
+The list needs a Gray whose live pages can hold a chat. On an older one the Bots page
 lists the connections alone.
 
 ### Bots of other apps
 
 Other AI assistants can message Gray, and Gray can ask them questions. Any
-bot that speaks MCP over HTTP works. **Connect a bot** on the wall has all of this.
+bot that speaks MCP over HTTP works. **Connect** above the list has all of this.
 
 **Adding.** `gray bots add NAME` accepts any name and prints how to connect
 the bot. A known name such as `hermes` or `dots` picks its setup steps;

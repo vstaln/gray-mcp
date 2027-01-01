@@ -10,6 +10,7 @@ use crate::bots::presets;
 use crate::bots::questions::{self, State};
 use crate::bots::service;
 use crate::bots::store::{BotRecord, RequestStatus, load_config, load_queue, visible_text};
+use crate::bots::wake;
 
 const RECENT: usize = 50;
 
@@ -24,6 +25,12 @@ pub async fn all(home: &Path, only: Option<&str>) -> anyhow::Result<Value> {
         bots.push(one(home, &bot, online, only.is_some())?);
     }
     bots.sort_by_key(|b| b["name"].as_str().unwrap_or_default().to_string());
+    Ok(json!({"version": 1, "on": service::listening(cfg.port), "bots": bots}))
+}
+
+pub fn known(home: &Path) -> anyhow::Result<Value> {
+    let cfg = load_config(home)?;
+    let bots = cfg.bots.values().map(|bot| one(home, bot, None, false)).collect::<anyhow::Result<Vec<_>>>()?;
     Ok(json!({"version": 1, "on": service::listening(cfg.port), "bots": bots}))
 }
 
@@ -44,6 +51,7 @@ fn one(home: &Path, bot: &BotRecord, online: Option<bool>, full: bool) -> anyhow
         "logo": presets::of(home, bot).and_then(|p| p.logo),
         "status": status,
         "seen_at": bot.last_seen_at,
+        "asleep": wake::asleep(home, bot),
         "needs_you": count("needs_you"),
         "working": count("working"),
         "last": chat.last(),

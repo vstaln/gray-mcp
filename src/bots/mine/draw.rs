@@ -4,9 +4,12 @@ use serde_json::{Value, json};
 use super::look::{COLORS, choices, color, styled, text, threaded, with};
 use super::news::{Heard, State};
 use super::pack::missing;
-use super::wall::{Act, Field, PANEL, Shown, TINTS, Wall, bright};
+use super::wall::{Act, Field, Shown, TINTS, View, Wall, bright};
 
 const LETTER: f64 = 0.53;
+const ROW: f64 = 60.;
+
+type Notice = (&'static str, &'static str, f64, Act);
 
 fn short(text: &str, wide: f64, size: f64) -> String {
     let most = ((wide / (size * LETTER)) as usize).max(1);
@@ -155,99 +158,180 @@ impl Wall {
         (ago(heard.at), "mute", 0)
     }
 
-    pub(super) fn wall(&mut self) {
-        let (pad, gap) = (16., 16.);
-        let inner = self.wide - pad * 2.;
-        let across = (((inner + gap) / (216. + gap)) as usize).clamp(1, 5);
-        let w = (inner - gap * (across - 1) as f64) / across as f64;
-        let high = (w * 0.96).round();
-        let mut top = pad - self.scroll;
-        let old = self.shared.get().old;
-        if old {
-            self.fill(pad, top, inner, 50., "text:0.06");
-            let said = "My bots is part of this page now, and your bots came along. The old plugin can go.";
-            self.label(pad + 14., top + 17., 13., &short(said, inner - 170., 13.), "text");
-            self.button(pad + inner - 138., top + 8., 130., "Remove the old", Act::DropOld, "text");
-            top += 66.;
-        }
-        if !self.note.is_empty() {
-            let note = short(&self.note, inner, 13.);
-            self.label(pad, top, 13., &note, "warn");
-            top += 30.;
-        }
+    fn ordered(&self) -> Vec<Shown> {
         let mut those = self.bots.clone();
-        those.sort_by_key(|b| (std::cmp::Reverse(self.stands(b).2), std::cmp::Reverse(self.latest(b).at)));
-        let (sign_ins, closed) = {
-            let found = self.shared.get();
-            (found.sign_ins, !found.on && !found.far.is_empty())
-        };
-        let connect = match () {
-            () if sign_ins > 0 => "One wants to connect. See if its number matches.",
-            () if closed => "Connections are off, so none can reach Gray. Turn them on here.",
-            () => "One from another app, like Hermes, OpenClaw or Dots.",
-        };
-        let connect = Tile::Add("Connect a bot", connect, Act::Connect, sign_ins > 0);
-        let add = Tile::Add("New bot", "Give it a name and a job.", Act::New, false);
-        let bots = those.iter().map(Tile::Bot);
-        let tiles: Vec<Tile> = match sign_ins > 0 {
-            true => std::iter::once(connect).chain(bots).chain([add]).collect(),
-            false => bots.chain([add, connect]).collect(),
-        };
-        let rows = tiles.len().div_ceil(across);
-        for (i, tile) in tiles.into_iter().enumerate() {
-            let (x, y) = (pad + (i % across) as f64 * (w + gap), top + (i / across) as f64 * (high + 108.));
-            let low = y + high + 12.;
-            match tile {
-                Tile::Add(title, about, act, needs) => {
-                    let over = self.hit(x, y, w, high + 88., act);
-                    self.fill(x, y, w, high, if over { "text:0.1" } else { "text:0.06" });
-                    let (mx, my) = (x + w / 2., y + high / 2.);
-                    self.fill(mx - 15., my - 1.5, 30., 3., "text");
-                    self.fill(mx - 1.5, my - 15., 3., 30., "text");
-                    self.label(x, low, 16., title, "text");
-                    if needs {
-                        self.flag(x + w, low);
-                    }
-                    for (k, line) in wrap(about, w, 13., 3).iter().enumerate() {
-                        let tint = if needs { "text" } else { "mute" };
-                        self.label(x, low + 24. + k as f64 * 18., 13., line, tint);
-                    }
-                }
-                Tile::Bot(bot) => {
-                    let over = self.hit(x, y, w, high + 88., Act::Open(bot.id.clone()));
-                    let turn = self.lean(&bot.id, x, w, over);
-                    if y < self.tall && y + high > 0. {
-                        self.card(&bot.look, x, y, w, high, Some(turn));
-                        if bot.outside.is_some() {
-                            self.fill(x + 8., y + 8., 58., 20., "page");
-                            self.write(x + 37., y + 11., 11., "Outside", "text", "center");
-                        }
-                    }
-                    let (word, tint, needs) = self.stands(bot);
-                    let wide = word.chars().count() as f64 * 6.6;
-                    match needs {
-                        3 => self.flag(x + w, low),
-                        _ => self.write(x + w, low + 3., 12., &word, tint, "right"),
-                    }
-                    self.label(x, low, 16., &short(&bot.name, w - wide - 22., 16.), "text");
-                    let heard = self.latest(bot).text;
-                    let said = [&heard, &bot.about, &bot.job].into_iter().find(|s| !s.is_empty());
-                    let said = said.map_or("It has no job yet.", String::as_str);
-                    for (k, line) in wrap(said, w, 13., 3).iter().enumerate() {
-                        let tint = if needs == 3 { "text" } else { "mute" };
-                        self.label(x, low + 24. + k as f64 * 18., 13., line, tint);
-                    }
-                }
-            }
-        }
-        self.most = (top + self.scroll + rows as f64 * (high + 108.) - self.tall).max(0.);
-        self.scroll = self.scroll.min(self.most);
+        those.sort_by_cached_key(|b| {
+            let made = || DateTime::parse_from_rfc3339(&b.since).map_or(0, |d| d.timestamp_millis());
+            let at = Some(self.latest(b).at).filter(|at| *at > 0).unwrap_or_else(made);
+            (std::cmp::Reverse(self.stands(b).2 == 3), std::cmp::Reverse(at))
+        });
+        those
     }
 
-    fn flag(&mut self, right: f64, y: f64) {
-        let wide = 59.4;
-        self.fill(right - wide - 16., y - 1., wide + 16., 22., "accent");
-        self.write(right - wide / 2. - 8., y + 2., 12., "Needs you", "page", "center");
+    fn count(&self, those: &[Shown]) -> (String, &'static str) {
+        let needs = those.iter().filter(|b| self.stands(b).2 == 3).count();
+        match (needs, those.len()) {
+            (1, _) => ("1 needs you".into(), "accent"),
+            (2.., _) => (format!("{needs} need you"), "accent"),
+            (_, 1) => ("1 bot".into(), "mute"),
+            (_, all) => (format!("{all} bots"), "mute"),
+        }
+    }
+
+    fn notices(&self, w: f64) -> (Vec<Notice>, Vec<String>, f64) {
+        let (old, sign_ins, closed) = {
+            let found = self.shared.get();
+            (found.old, found.sign_ins, !found.on && !found.far.is_empty())
+        };
+        let mut rows = Vec::new();
+        if old {
+            let said = "My bots is part of this page now, and your bots came along. The old plugin can go.";
+            rows.push((said, "Remove the old", 130., Act::DropOld));
+        }
+        if sign_ins > 0 {
+            rows.push(("A bot wants to connect. See if its number matches.", "Look", 72., Act::Connect));
+        } else if closed {
+            rows.push(("Connections are off, so bots of other apps can't reach Gray.", "Turn on", 88., Act::TurnOn));
+        }
+        let note = if self.note.is_empty() { Vec::new() } else { wrap(&self.note, w, 13., 2) };
+        let tall = rows.len() as f64 * 58. + if note.is_empty() { 0. } else { note.len() as f64 * 19. + 9. };
+        (rows, note, tall)
+    }
+
+    fn row(&mut self, bot: &Shown, x: f64, y: f64, w: f64) {
+        let over = self.hit(x, y, w, ROW, Act::Open(bot.id.clone()));
+        let on = self.on.as_ref() == Some(&bot.id) && (self.chat.is_some() || self.view == View::Talk);
+        if on || over {
+            self.fill(x, y, w, ROW, if on { "text:0.09" } else { "text:0.05" });
+        }
+        let (size, slim) = (40., w < 200.);
+        let turn = self.lean(&bot.id, x, w, over);
+        self.card(&bot.look, x + 8., y + 10., size, size, Some(turn));
+        let (word, tint, needs) = self.stands(bot);
+        let (left, right) = (x + 60., x + w - 10.);
+        if slim {
+            self.label(left, y + 22., 14., &short(&bot.name, right - left - 12., 14.), "text");
+            if needs == 3 {
+                self.fill(right - 7., y + 27., 7., 7., "accent");
+            }
+            return;
+        }
+        let wide = word.chars().count() as f64 * 6.6;
+        self.write(right, y + 13., 12., &word, if needs == 3 { "accent" } else { tint }, "right");
+        let name = short(&bot.name, right - left - wide - 10., 14.);
+        self.label(left, y + 11., 14., &name, "text");
+        let heard = self.latest(bot).text;
+        let said = [&heard, &bot.about, &bot.job].into_iter().find(|s| !s.is_empty());
+        let said = said.map_or("It has no job yet.", String::as_str);
+        let tint = if needs == 3 { "text" } else { "mute" };
+        self.label(left, y + 32., 13., &short(said, right - left, 13.), tint);
+    }
+
+    fn rows(&mut self, those: &[Shown], x: f64, top: f64, w: f64, low: f64) {
+        let all = those.len() as f64 * ROW;
+        self.side_most = (all - (low - top)).max(0.);
+        self.side = self.side.clamp(0., self.side_most);
+        for (i, bot) in those.iter().enumerate() {
+            let y = top + i as f64 * ROW - self.side;
+            if y + ROW > top && y < low {
+                self.row(bot, x, y, w);
+            }
+        }
+    }
+
+    pub(super) fn wall(&mut self) {
+        let w = (self.wide - 32.).min(720.);
+        let x = ((self.wide - w) / 2.).round();
+        let those = self.ordered();
+        let head = if self.tall > 560. { 40. } else { 16. };
+        let (notices, note, tall) = self.notices(w);
+        let mut y = head + 54.;
+        let top = y + tall;
+        self.rows(&those, x, top, w, self.tall);
+        self.cover(0., 0., self.wide, top);
+        self.head(&those, x, head, w);
+        for (said, word, wide, act) in notices {
+            self.fill(x, y, w, 50., "text:0.06");
+            self.label(x + 12., y + 17., 13., &short(said, w - wide - 36., 13.), "text");
+            self.button(x + w - wide - 8., y + 8., wide, word, act, "text");
+            y += 58.;
+        }
+        for line in note {
+            self.label(x + 8., y, 13., &line, "warn");
+            y += 19.;
+        }
+        if those.is_empty() {
+            let middle = self.wide / 2.;
+            self.write(middle, self.tall / 2. - 40., 14., "No bots yet. Give one a name and a job.", "mute", "center");
+            self.strong(middle - 50., self.tall / 2., 100., "New bot", Act::New);
+        }
+    }
+
+    fn cover(&mut self, x: f64, y: f64, w: f64, h: f64) {
+        self.fill(x, y, w, h, "page");
+        self.hit(x, y, w, h, Act::Nothing);
+    }
+
+    fn head(&mut self, those: &[Shown], x: f64, y: f64, w: f64) {
+        let (said, tint) = self.count(those);
+        self.label(x + 8., y + 5., 20., "Bots", "text");
+        self.label(x + 64., y + 11., 13., &said, tint);
+        self.button(x + w - 92., y, 92., "New bot", Act::New, "text");
+        self.button(x + w - 92. - 92., y, 84., "Connect", Act::Connect, "text");
+    }
+
+    pub(super) fn pane(&mut self, bot: &Shown, w: f64) {
+        let (pad, top, inner, slim) = (16., 48., w - 32., w < 200.);
+        let (mut job, mut facts, mut note) = (Vec::new(), Vec::new(), Vec::new());
+        if !slim {
+            let does = if bot.job.is_empty() { "It has no job yet." } else { &bot.job };
+            (job, facts) = (wrap(does, inner, 13., 3), self.about(bot));
+            let asleep = bot.outside.as_ref().map_or("", |o| o.asleep.as_str());
+            if let Some(said) = [self.note.as_str(), asleep].into_iter().find(|s| !s.is_empty()) {
+                note = wrap(said, inner, 12., 4);
+            }
+        }
+        let lines = job.len() as f64 * 19. + facts.len() as f64 * 21. + note.len() as f64 * 17.;
+        let low = self.tall - 66. - if slim { 0. } else { lines + 19. };
+        let those = self.ordered();
+        self.rows(&those, 0., top, w - 1., low);
+        self.cover(0., 0., w, top);
+        self.back(pad, 17.);
+        let (x, over) = (w - 43., self.hit(w - 43., 9., 32., 30., Act::New));
+        self.fill(x, 9., 32., 30., if over { "text:0.12" } else { "text:0.06" });
+        self.fill(x + 10., 23.2, 12., 1.6, "text");
+        self.fill(x + 15.2, 18., 1.6, 12., "text");
+        self.cover(0., low, w, self.tall - low);
+        self.fill(0., low, w, 1., "line");
+        let mut y = low + 14.;
+        for line in &job {
+            self.label(pad, y, 13., line, "text");
+            y += 19.;
+        }
+        y += 3.;
+        for (title, said) in &facts {
+            self.label(pad, y, 13., title, "mute");
+            self.label(pad + 54., y, 13., &short(said, inner - 54., 13.), "mute");
+            y += 21.;
+        }
+        y += 4.;
+        for line in &note {
+            self.label(pad, y, 12., line, "warn");
+            y += 17.;
+        }
+        let y = self.tall - 50.;
+        self.button(pad, y, 84., "Change", Act::Change, "text");
+        let other = match () {
+            () if slim => None,
+            () if bot.outside.is_some() => Some(("Settings", 92., Act::Settings)),
+            () if bot.wake.is_some() => Some((if bot.paused { "Resume" } else { "Pause" }, 84., Act::Pause)),
+            () if !bot.wants.is_empty() => Some(("Turn on", 84., Act::Start)),
+            () => None,
+        };
+        if let Some((word, wide, act)) = other {
+            self.button(pad + 92., y, wide, word, act, "text");
+        }
+        self.fill(w - 1., 0., 1., self.tall, "line");
     }
 
     fn back(&mut self, x: f64, y: f64) {
@@ -258,22 +342,7 @@ impl Wall {
         self.label(x + 14., y, 13., "All bots", "text");
     }
 
-    pub(super) fn one(&mut self, bot: &Shown, w: f64) {
-        let pad = 16.;
-        let inner = w - pad * 2.;
-        self.fill(w - 1., 0., 1., self.tall, "line");
-        self.back(pad, 16.);
-        let high = inner.min(self.tall * 0.4);
-        self.stage(&bot.look, pad, 48., inner, high);
-        let mut y = 48. + high + 16.;
-        self.label(pad, y, 22., &short(&bot.name, inner, 22.), "text");
-        y += 36.;
-        let job = if bot.job.is_empty() { "It has no job yet." } else { &bot.job };
-        for line in wrap(job, inner, 13., 4) {
-            self.label(pad, y, 13., &line, "mute");
-            y += 19.;
-        }
-        y += 10.;
+    fn about(&self, bot: &Shown) -> Vec<(&'static str, String)> {
         let today = self.shared.get().today.get(&bot.id).copied().unwrap_or_default();
         let mut facts = Vec::new();
         match &bot.outside {
@@ -298,50 +367,17 @@ impl Wall {
         if !missing.is_empty() {
             facts.push(("Needs", missing.join(", ")));
         }
-        for (title, said) in facts {
-            self.label(pad, y, 13., title, "mute");
-            self.label(pad + 54., y, 13., &short(&said, inner - 54., 13.), "text");
-            y += 22.;
-        }
-        y += 10.;
-        self.button(pad, y, 84., "Change", Act::Change, "text");
-        if bot.outside.is_some() {
-            self.button(pad + 92., y, 92., "Settings", Act::Settings, "text");
-        } else if bot.wake.is_some() {
-            self.button(pad + 92., y, 84., if bot.paused { "Resume" } else { "Pause" }, Act::Pause, "text");
-        } else if !bot.wants.is_empty() {
-            self.button(pad + 92., y, 84., "Turn on", Act::Start, "text");
-        }
-        if !self.note.is_empty() {
-            for (k, line) in wrap(&self.note.clone(), inner, 12., 3).iter().enumerate() {
-                self.label(pad, y + 44. + k as f64 * 17., 12., line, "warn");
-            }
-        }
-        let size = (inner - 32.) / 5.;
-        let top = self.tall - 16. - size;
-        if top > y + 44. {
-            let others: Vec<Shown> = self.bots.iter().filter(|b| b.id != bot.id).take(5).cloned().collect();
-            for (i, other) in others.iter().enumerate() {
-                let x = pad + i as f64 * (size + 8.);
-                let over = self.hit(x, top, size, size, Act::Open(other.id.clone()));
-                self.card(&other.look, x, top, size, size, None);
-                if over || self.stands(other).2 == 3 {
-                    self.fill(x, top - 5., size, 3., if over { "text" } else { "accent" });
-                }
-            }
-        }
-        if bot.outside.is_none() {
-            self.scroll = 0.;
-        }
+        facts
     }
 
     pub(super) fn talk(&mut self, bot: &Shown) {
         let Some(out) = &bot.outside else { return };
-        self.one(bot, PANEL);
+        let side = self.panel();
+        self.pane(bot, side);
         let size = 13.4;
-        let room = self.wide - PANEL;
+        let room = self.wide - side;
         let wide = (room - 48.).min(560.);
-        let left = PANEL + (room - wide) / 2.;
+        let left = side + (room - wide) / 2.;
         let field = self.edit == Some(Field::Say);
         let typed = if field { self.typed.clone() } else { self.drafts.get(&bot.id).cloned().unwrap_or_default() };
         let mut lines = Vec::new();
@@ -363,7 +399,7 @@ impl Wall {
                 if 0. < y && y < foot - 20. {
                     let today = day == Local::now().date_naive();
                     let day = if today { "Today".into() } else { day.format("%-d %B").to_string() };
-                    self.write(PANEL + room / 2., y, 11., &day, "mute", "center");
+                    self.write(side + room / 2., y, 11., &day, "mute", "center");
                 }
             }
             y -= 18.;
@@ -371,17 +407,17 @@ impl Wall {
         self.most = (self.scroll - y + 16.).max(0.);
         self.scroll = self.scroll.min(self.most);
         let fresh = out.status == "not_connected";
-        if all.is_empty() && (chat.is_some() || fresh) {
+        if all.is_empty() && chat.is_some() {
             let hint = match fresh {
                 true => format!("{} is not connected yet.", bot.name),
                 false => format!("Say something to {}, or wait until it asks one of your bots.", bot.name),
             };
-            self.write(PANEL + room / 2., foot / 2., 14., &short(&hint, room - 32., 14.), "mute", "center");
+            self.write(side + room / 2., foot / 2., 14., &short(&hint, room - 32., 14.), "mute", "center");
             if fresh {
-                self.strong(PANEL + room / 2. - 60., foot / 2. + 34., 120., "Set it up", Act::Settings);
+                self.strong(side + room / 2. - 60., foot / 2. + 34., 120., "Set it up", Act::Settings);
             }
         }
-        self.fill(PANEL, foot - 1., room, self.tall - foot + 1., "page");
+        self.fill(side, foot - 1., room, self.tall - foot + 1., "page");
         self.hit(left, foot, wide, high, Act::Type(Field::Say));
         self.fill(left, foot, wide, high, "text:0.06");
         for (k, line) in lines.iter().enumerate() {
@@ -767,11 +803,6 @@ impl Wall {
         self.label(x + 38., y + 10., 14., &if field { format!("{}▏", self.typed) } else { base }, "text");
         y + 36.
     }
-}
-
-enum Tile<'a> {
-    Bot(&'a Shown),
-    Add(&'static str, &'static str, Act, bool),
 }
 
 fn capital(word: &str) -> String {

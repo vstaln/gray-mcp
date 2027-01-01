@@ -30,6 +30,7 @@ pub struct Shown {
 pub struct Outside {
     pub name: String,
     pub status: String,
+    pub asleep: String,
     pub heard: Heard,
 }
 
@@ -121,8 +122,10 @@ fn outsiders(home: &Path, found: &Value) -> Vec<Shown> {
             () => State::Calm,
         };
         let said = last["answer"].as_str().or(last["text"].as_str()).unwrap_or_default();
+        let yours = last["answer"].is_null() && last["from"] == "You" || last["asks_you"] == true;
         let said = match last["state"] == "needs_you" {
             true => format!("Asks {}: {said}", text(&last["to"])),
+            false if yours && !said.is_empty() => format!("You: {said}"),
             false => said.to_string(),
         };
         let at = last["answered_at"].as_i64().or(last["at"].as_i64()).unwrap_or_default() * 1000;
@@ -138,6 +141,7 @@ fn outsiders(home: &Path, found: &Value) -> Vec<Shown> {
             outside: Some(Outside {
                 name,
                 status: text(&bot["status"]),
+                asleep: text(&bot["asleep"]),
                 heard: Heard { text: news::plain(&said), at, state },
             }),
         });
@@ -146,6 +150,12 @@ fn outsiders(home: &Path, found: &Value) -> Vec<Shown> {
         log::warn!("the looks of outside bots were not kept: {e}");
     }
     all
+}
+
+fn found(home: &Path, said: &Value, shared: &Shared) {
+    let (far, sign_ins, old) = (outsiders(home, said), page::sign_ins(home), keep::has_old(home));
+    let mut found = shared.get();
+    (found.far, found.on, found.sign_ins, found.old) = (far, said["on"] == true, sign_ins, old);
 }
 
 fn listen(home: &Path, shared: &Shared) {
@@ -163,13 +173,8 @@ fn listen(home: &Path, shared: &Shared) {
         }
         if near.is_some() || nudged || due(looked, 10) {
             looked = Some(Instant::now());
-            let (said, old) = (rt.block_on(data::all(home, None)), keep::has_old(home));
-            let sign_ins = page::sign_ins(home);
-            if let Ok(said) = said {
-                let far = outsiders(home, &said);
-                let mut found = shared.get();
-                (found.far, found.on, found.sign_ins) = (far, said["on"] == true, sign_ins);
-                found.old = old;
+            if let Ok(said) = rt.block_on(data::all(home, None)) {
+                found(home, &said, shared);
             }
             if let Some(name) = near
                 && let Ok(said) = rt.block_on(data::all(home, Some(&name)))
@@ -187,6 +192,10 @@ fn listen(home: &Path, shared: &Shared) {
                     Ok(today) => found.today.insert(bot.id.clone(), today),
                     Err(_) => found.today.remove(&bot.id),
                 };
+            }
+            let today = shared.get().today.clone();
+            if let Err(e) = keep::save_today(home, &today) {
+                log::warn!("today's runs were not kept: {e}");
             }
         }
         shared.rest();
@@ -207,6 +216,8 @@ pub enum Field {
 #[derive(Clone, PartialEq, Debug)]
 pub enum Act {
     Open(String),
+    Nothing,
+    TurnOn,
     Wall,
     Change,
     Chat,
@@ -259,10 +270,13 @@ pub struct Wall {
     pub sure: Option<String>,
     pub scroll: f64,
     pub most: f64,
+    pub side: f64,
+    pub side_most: f64,
     pub mouse: (f64, f64),
     hits: Vec<([f64; 4], Act)>,
     pub out: Vec<String>,
     pub wide: f64,
+    full: f64,
     pub tall: f64,
     pub dark: bool,
     pub now: f64,
@@ -306,10 +320,13 @@ impl Wall {
             sure: None,
             scroll: 0.,
             most: 0.,
+            side: 0.,
+            side_most: 0.,
             mouse: (-1., -1.),
             hits: Vec::new(),
             out: Vec::new(),
             wide: 0.,
+            full: 0.,
             tall: 0.,
             dark: false,
             now: 0.,
@@ -423,6 +440,7 @@ impl Wall {
             Act::Settings => {
                 self.sub = self.far().map(|o| words(&["bots", "page", "show", &o.name]));
             }
+            Act::TurnOn => self.tell(&["page", "start"]),
             Act::DropOld => {
                 self.shared.get().old = false;
                 self.shared.apart("Could not remove it", keep::drop_old);
@@ -436,7 +454,7 @@ impl Wall {
                     Err(e) => self.note = format!("Could not save: {e}"),
                 }
                 self.read(true);
-                (self.view, self.scroll) = (View::Change, 0.);
+                (self.view, self.open, self.scroll) = (View::Change, whole, 0.);
                 self.swing();
             }
             Act::Turn => (self.grip, self.until, self.speed) = (Some(self.mouse.0), None, 0.),
@@ -709,6 +727,11 @@ impl Wall {
                 "up" => self.grip = None,
                 "wheel" => {
                     let by = event["dy"].as_f64().unwrap_or_default();
+                    let listed = self.chat.is_some() || self.view == View::Wall;
+                    if listed || self.view == View::Talk && self.mouse.0 < self.panel() {
+                        self.side = (self.side - by).clamp(0., self.side_most);
+                        continue;
+                    }
                     let by = if self.view == View::Talk && self.chat.is_none() { -by } else { by };
                     self.scroll = (self.scroll - by).clamp(0., self.most.max(0.));
                 }
@@ -720,6 +743,10 @@ impl Wall {
                 _ => {}
             }
         }
+    }
+
+    pub fn panel(&self) -> f64 {
+        if self.wide < 680. { 160. } else { PANEL }
     }
 
     fn under(&self) -> Option<Act> {
@@ -838,14 +865,25 @@ impl Wall {
         self.out.clear();
         self.hits.clear();
         self.chat = ask["chat"].as_str().map(str::to_string);
+        let mut to = String::new();
+        if let Some(open) = self.open.take() {
+            let beside = if self.chat.is_some() { self.wide } else { self.panel() };
+            to = format!(r#""open":{},"beside":{beside},"#, json!(open));
+            (self.wide, self.chat) = match open.is_empty() {
+                true => (if self.full > 0. { self.full } else { self.wide }, None),
+                false => (beside, Some(open)),
+            };
+        } else if self.chat.is_none() {
+            self.full = self.wide;
+        }
         let here = self.bots.iter().find(|b| self.chat.as_ref().is_some_and(|c| *c == b.session)).cloned();
-        if let Some(here) = &here {
+        if let Some(here) = here.as_ref().filter(|_| self.view == View::Wall) {
             self.on = Some(here.id.clone());
         }
         let busy = self.asking.as_ref().is_some_and(|a| Some(&a.bot) == self.on.as_ref());
         self.turned(busy);
         match (here, self.view, self.bot().cloned()) {
-            (Some(here), ..) => self.one(&here, self.wide),
+            (Some(here), ..) => self.pane(&here, self.wide),
             (None, View::Change, Some(bot)) => self.edited(&bot),
             (None, View::Talk, Some(bot)) if bot.outside.is_some() => self.talk(&bot),
             _ => self.wall(),
@@ -860,10 +898,6 @@ impl Wall {
             () if self.now - self.touched < 20. || self.view == View::Talk => 1.,
             () => 0.25,
         };
-        let mut to = String::new();
-        if let Some(open) = self.open.take() {
-            to = format!(r#""open":{},"beside":{PANEL},"#, json!(open));
-        }
         if let Some(sub) = self.sub.take() {
             to += &format!(r#""page":{},"#, json!(sub));
         }
@@ -879,6 +913,11 @@ pub fn live(home: &Path) -> anyhow::Result<()> {
     let mut wall = Wall::new(home);
     keep::take_over(home);
     let (at, shared) = (home.to_path_buf(), wall.shared.clone());
+    shared.get().heard = news::known(home);
+    shared.get().today = keep::known_today(home);
+    if let Ok(said) = data::known(home) {
+        found(home, &said, &shared);
+    }
     std::thread::spawn(move || listen(&at, &shared));
     let mut out = std::io::stdout().lock();
     for line in std::io::stdin().lock().lines() {
@@ -902,6 +941,7 @@ pub fn glance(home: &Path, page: &mut Value, waiting: &[String]) {
     if !names.is_empty() {
         let needs = if names.len() == 1 { "needs" } else { "need" };
         page["badge"] = json!(names.len());
+        page["badge_text"] = json!(format!("{} {needs} you", names.len()));
         page["notice"] = json!(format!("{} {needs} you", names[..names.len().min(2)].join(" and ")));
     }
 }
