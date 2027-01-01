@@ -44,6 +44,7 @@ pub async fn run(home: &Path, args: &[String]) -> anyhow::Result<()> {
     let rest = args.get(1..).unwrap_or_default();
     let page = match head {
         "" => render_main(home),
+        "sign-in" => render_signin(home, rest.first().map(String::as_str).unwrap_or_default()),
         "show" => render_bot(home, rest.first().map(String::as_str).unwrap_or_default()),
         _ => {
             match act(home, head, rest).await {
@@ -854,22 +855,54 @@ fn waiting_rows(home: &Path, cfg: &BotsConfig, queue: &[BotRequest], only: Optio
             })
             .collect();
         actions.push(json!({"label": "Deny", "argv": ["bots", "page", "deny-auth", p.id]}));
+        actions.push(json!({"label": "Details", "page": ["bots", "page", "sign-in", p.id]}));
         rows.push(json!({
             "id": format!("auth-{}", p.id),
             "logo": hinted.and_then(|b| logo(presets::of(home, b).as_ref())),
             "icon": "globe",
             "title": format!("{} wants to connect", hinted.map_or(host.as_str(), |b| b.display_name.as_str())),
             "detail": format!(
-                "Allow it only if your browser shows {}. Asked {} from {host}.",
+                "Allow it only if your browser shows {}. Asked {}.",
                 p.number(),
                 ago(p.created_at, now)
             ),
-            "text": if expected { String::new() } else { literal_block(&signin(cfg, p)) },
+            "text": who_asks(p, bare, hinted.map_or("the bot", |b| &b.display_name), expected),
             "tone": "warn",
             "actions": actions,
         }));
     }
     Ok(rows)
+}
+
+fn who_asks(p: &PendingAuth, host: &str, title: &str, expected: bool) -> String {
+    let plain = |c: &char| c.is_alphanumeric() || matches!(c, ' ' | '.' | '-');
+    let name: String = p.client_name.as_deref().unwrap_or_default().chars().filter(plain).take(40).collect();
+    let name = match name.trim() {
+        "" => "It gives no name".to_string(),
+        name => format!("It calls itself {name}"),
+    };
+    let from = match host {
+        _ if expected => format!("It signs in from {host}, which belongs to {title}."),
+        "127.0.0.1" | "localhost" | "[" => format!("{name}, which Gray cannot check. It signs in on this computer."),
+        _ => format!("{name}, which Gray cannot check. It signs in from {host}."),
+    };
+    format!(
+        "{from} It will be able to send Gray messages, read its own conversation with Gray and answer Gray's questions. It cannot see your other chats, and Gray acts on a message only after you approve it."
+    )
+}
+
+fn render_signin(home: &Path, id: &str) -> anyhow::Result<Value> {
+    let cfg = load_config(home)?;
+    let oauth = load_oauth(home)?;
+    let Some(p) = oauth.pending.get(id) else {
+        return Ok(json!({"version": 1, "title": "Sign-in", "about": "This sign-in has ended."}));
+    };
+    Ok(json!({
+        "version": 1,
+        "title": "Sign-in details",
+        "about": "What the bot sent when it asked to connect. Gray cannot check the name it gives.",
+        "sections": [{"id": "raw", "text": literal_block(&signin(&cfg, p))}],
+    }))
 }
 
 fn signin(cfg: &BotsConfig, p: &PendingAuth) -> String {
