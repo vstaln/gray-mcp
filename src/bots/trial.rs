@@ -26,7 +26,7 @@ pub fn prepare(home: &Path, name: &str) -> anyhow::Result<Ask> {
 pub async fn start(home: &Path, name: &str) -> anyhow::Result<bool> {
     let cfg = load_config(home)?;
     let bot = cfg.bots.get(name).ok_or_else(|| anyhow!("that bot is no longer here"))?;
-    ensure!(service::listening(cfg.port), "bots are off; turn them on first");
+    ensure!(service::listening(cfg.port), "connections are off; turn them on first");
     ensure!(bot.met(), "{} is not connected yet", bot.display_name);
     let ask = prepare(home, name)?;
     if bot.a2a_url.is_some() {

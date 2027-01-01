@@ -103,6 +103,7 @@ pub async fn handle(req: &Value, hub: &Arc<Hub>, io: &Io, cwd: &Path) -> Option<
             let mut tools = hub.tools();
             tools.push(crate::doctor::tool_def());
             tools.extend(crate::bots::tools::defs());
+            tools.extend(crate::bots::mine::tools::defs());
             Some(json!({"tools": tools}))
         }
         "tool/call" => {
@@ -119,11 +120,20 @@ pub async fn handle(req: &Value, hub: &Arc<Hub>, io: &Io, cwd: &Path) -> Option<
                 Some(crate::doctor::call(&args, &cwd).await)
             } else if let Some(out) = crate::bots::tools::call(name, &args, params["session"]["id"].as_str()).await {
                 Some(out)
+            } else if let Some(out) = own_bots(name, &args, params["session"]["id"].as_str()).await {
+                Some(out)
             } else if name == crate::slim::SCHEMA_TOOL {
                 Some(hub.schema(&args))
             } else {
                 Some(hub.call(name, args).await)
             }
+        }
+        "agent/before_start" => {
+            let session = params["session"]["id"].as_str().unwrap_or_default();
+            let text = crate::gray_home().ok().and_then(|home| crate::bots::mine::keep::brief(&home, session));
+            let rules = text.as_ref().and_then(|_| crate::bots::deliver::asked_rules());
+            let text: Vec<String> = text.into_iter().chain(rules).collect();
+            Some(json!({"text": text.join("\n\n")}))
         }
         "command/run" => {
             let cmd_name = params.get("command").and_then(Value::as_str).unwrap_or("").trim_start_matches('/');
@@ -159,6 +169,13 @@ pub async fn handle(req: &Value, hub: &Arc<Hub>, io: &Io, cwd: &Path) -> Option<
             None
         }
     }
+}
+
+async fn own_bots(name: &str, args: &Value, session: Option<&str>) -> Option<Value> {
+    let (home, name) = (crate::gray_home().ok()?, name.to_string());
+    let (args, session) = (args.clone(), session.map(str::to_string));
+    let call = move || crate::bots::mine::tools::call(&home, &name, &args, session.as_deref());
+    tokio::task::spawn_blocking(call).await.ok()?
 }
 
 fn tool_count(n: usize) -> String {

@@ -3,7 +3,7 @@
   <img src="assets/modelcontextprotocol.svg" alt="modelcontextprotocol" width="96">
 </p>
 <h1 align="center">gray-mcp</h1>
-<p align="center">Model Context Protocol for gray — one binary, client and server.</p>
+<p align="center">Model Context Protocol for gray, and the Bots page — one binary.</p>
 <p align="center">
   <a href="https://github.com/vstaln/gray-mcp/blob/main/LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-blue.svg"></a>
   <img alt="gray plugin" src="https://img.shields.io/badge/gray-plugin-7aa2f7.svg">
@@ -178,8 +178,37 @@ Claude Desktop / Cursor-style config:
 
 ## Bots
 
+**Bots** in Gray's sidebar holds two kinds of bots on one wall: bots of your own, and
+bots of other apps, which carry the tag Outside. One that needs you is marked and
+comes first, and the sidebar counts them.
+
+![Your own bots and bots of other apps](assets/bots.png)
+
+### Bots of your own
+
+**New bot** makes one, and so does asking Gray in any chat. A bot has a name, a job
+and a chat of its own, which stays out of your other chats. With a time like `every 1h`,
+`weekdays 9:00` or `every monday 6pm` it does its job by itself, also while Gray is
+closed, as long as the gateway runs (`gray gateway install`). It stops for the day after
+24 runs unless you set another limit, and **Pause** stops it until you resume it.
+
+![One bot and its chat](assets/one-bot.png)
+
+**Change** sets how it looks: form, color, mark, top, foot and room, in concrete or in
+thread. Write what you want next to **Ask AI** to have it designed for you. The tools
+behind this are `bot_list`, `bot_guide`, `bot_make` and `bot_change`.
+
+Your bots are in `~/.gray/mybots`, one folder each, and a bot you remove is kept in
+`~/.gray/mybots/.removed`. Bots from the older `mybots` plugin show up here by
+themselves. The page then offers to remove that plugin, which leaves the bots alone.
+
+The wall needs a Gray whose live pages can hold a chat. On an older one the Bots page
+lists the connections alone.
+
+### Bots of other apps
+
 Other AI assistants can message Gray, and Gray can ask them questions. Any
-bot that speaks MCP over HTTP works.
+bot that speaks MCP over HTTP works. **Connect a bot** on the wall has all of this.
 
 **Adding.** `gray bots add NAME` accepts any name and prints how to connect
 the bot. A known name such as `hermes` or `dots` picks its setup steps;
@@ -253,7 +282,7 @@ https or http on this computer, with `--token` for a Bearer header and
 `--secret` for an `X-Webhook-Signature-V2` signature of `X-Webhook-Timestamp`, a full
 stop and the body.
 
-![Talking to Hermes from the Bots page](assets/talking-to-hermes.png)
+![What a bot of another app asked and got](assets/outside-bot.png)
 
 **Talking directly.** Hermes, OpenClaw and any other bot that speaks
 [A2A](https://a2a-protocol.org) 1.0 get Gray's questions at once and their
@@ -263,7 +292,7 @@ another bot, `gray bots add NAME` and then `gray bots reach NAME ADDRESS`, with
 answers, and `gray bots list` says which ones are online. Each question from a
 chat starts afresh unless Gray says it is a follow-up.
 
-**Passing work between bots.** A bot of your own, from the `mybots` plugin, asks
+**Passing work between bots.** A bot of your own asks
 an outside bot with the same `bots_ask`, and the outside bot is told which of
 your bots is asking. It can write back to that bot by name with the `to` field of
 `bot_send_message`; your bot gets it in its own chat after you approve it.

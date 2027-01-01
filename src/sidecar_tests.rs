@@ -102,5 +102,6 @@ async fn tool_call_unknown_tool_is_error() {
     // No servers connected → only the built-in tools.
     let mut built_in = vec![crate::doctor::tool_def()];
     built_in.extend(crate::bots::tools::defs());
+    built_in.extend(crate::bots::mine::tools::defs());
     assert_eq!(tools["tools"], json!(built_in));
 }
