@@ -26,6 +26,12 @@ pub async fn all(home: &Path, only: Option<&str>) -> anyhow::Result<Value> {
     Ok(json!({"version": 1, "on": service::listening(cfg.port), "bots": bots}))
 }
 
+pub fn known(home: &Path) -> anyhow::Result<Value> {
+    let cfg = load_config(home)?;
+    let bots = cfg.bots.values().map(|bot| one(home, bot, None, false)).collect::<anyhow::Result<Vec<_>>>()?;
+    Ok(json!({"version": 1, "on": service::listening(cfg.port), "bots": bots}))
+}
+
 fn one(home: &Path, bot: &BotRecord, online: Option<bool>, full: bool) -> anyhow::Result<Value> {
     let chat = chat(home, bot)?;
     let status = match online {

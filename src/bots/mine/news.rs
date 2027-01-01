@@ -66,6 +66,19 @@ fn told(items: &[Value]) -> Heard {
     Heard { text, at: at(said.or(last)), state }
 }
 
+fn read(said: &Value) -> Heard {
+    Heard {
+        text: said["text"].as_str().unwrap_or_default().into(),
+        at: said["at"].as_i64().unwrap_or_default(),
+        state: STATES.iter().find(|s| said["state"] == s.1).map_or(State::Calm, |s| s.0),
+    }
+}
+
+pub fn known(home: &Path) -> HashMap<String, Heard> {
+    let kept = keep::read(&keep::folder(home).join(".news.json")).unwrap_or_default();
+    kept.iter().map(|(id, said)| (id.clone(), read(said))).collect()
+}
+
 pub fn news(home: &Path, bots: &[Bot]) -> anyhow::Result<HashMap<String, Heard>> {
     let kept = keep::folder(home).join(".news.json");
     let mut chats = HashMap::new();
@@ -96,10 +109,5 @@ pub fn news(home: &Path, bots: &[Bot]) -> anyhow::Result<HashMap<String, Heard>>
         known.retain(|id, _| chats.contains_key(id));
         keep::write(&kept, &Value::Object(known.clone()))?;
     }
-    let read = |said: &Value| Heard {
-        text: said["text"].as_str().unwrap_or_default().into(),
-        at: said["at"].as_i64().unwrap_or_default(),
-        state: STATES.iter().find(|s| said["state"] == s.1).map_or(State::Calm, |s| s.0),
-    };
     Ok(known.iter().map(|(id, said)| (id.clone(), read(said))).collect())
 }
