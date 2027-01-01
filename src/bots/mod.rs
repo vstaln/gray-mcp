@@ -14,6 +14,7 @@ pub mod own;
 pub mod page;
 pub mod plugin;
 pub mod presets;
+pub mod questions;
 pub mod service;
 pub mod setup;
 pub mod store;

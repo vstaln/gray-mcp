@@ -14,7 +14,7 @@ use subtle::ConstantTimeEq;
 
 use crate::bots::wait::Wait;
 use crate::bots::wake::Missed;
-use crate::bots::{asks, presets};
+use crate::bots::{asks, presets, questions};
 
 pub const ASKS_PER_DAY: usize = 20;
 pub const DEFAULT_PORT: u16 = 7865;
@@ -665,6 +665,7 @@ pub fn remove_bot(home: &Path, raw_name: &str) -> anyhow::Result<BotRecord> {
         });
         Ok(())
     })?;
+    questions::forget(home, &name)?;
     asks::forget(home, &name)?;
 
     Ok(removed)

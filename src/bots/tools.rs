@@ -9,6 +9,7 @@ use crate::bots::asks::{self, Ask, AskStatus};
 use crate::bots::cli::serving;
 use crate::bots::link;
 use crate::bots::presets;
+use crate::bots::questions;
 use crate::bots::store::{
     ASKS_PER_DAY, BotRecord, BotsConfig, load_config, load_subscriptions, now_secs, random_hex, validate_bot_name,
     visible_text,
@@ -151,6 +152,12 @@ async fn ask(home: &Path, args: &Value, session: Option<&str>) -> anyhow::Result
             AskStatus::Waiting if current.held => {
                 return Ok(format!(
                     "{} is offline. Gray asks it as soon as it is back. The ask id is {}; read the answer later with bots_read.",
+                    bot.display_name, ask.id
+                ));
+            }
+            AskStatus::Waiting if questions::stops(home, &ask.id) => {
+                return Ok(format!(
+                    "{} asked the user a question and goes on when they answer it on its page under Bots. The ask id is {}; read the answer later with bots_read.",
                     bot.display_name, ask.id
                 ));
             }

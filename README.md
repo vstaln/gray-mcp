@@ -332,6 +332,13 @@ is woken once more. A question from your bots to a bot on this computer that is
 offline is kept for a day and sent as soon as it is back. A bot that Gray can't
 wake says so on its page, with the one step that fixes it.
 
+**When a bot needs you.** A bot of another app that can't go on without you calls
+`bot_ask_owner` with one short question and two to four answers to tap. It shows
+in its chat under Bots, where you can also write your own words. The job stops
+there, and your answer wakes the bot, which goes on with the same job. An answer
+settles only that question: messages to Gray still wait for your approval. Your
+own bots end their message with the question, and Gray shows the same buttons.
+
 **Linking bots.** Link on a bot's page lets two bots ask each other questions
 with `bot_ask_bot`, without your approval and at most 30 an hour for each bot.
 Bots you have not linked cannot see or reach each other.

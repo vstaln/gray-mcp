@@ -18,6 +18,7 @@ use crate::bots::mine::{keep, pack::Pack};
 use crate::bots::own;
 use crate::bots::page;
 use crate::bots::presets;
+use crate::bots::questions;
 use crate::bots::service;
 use crate::bots::setup::{effective_public_url, format_add_instructions, format_setup_instructions, tunnel_commands};
 use crate::bots::store::{
@@ -167,6 +168,13 @@ pub enum BotsCmd {
     Approve {
         #[arg(help = "The id shown by approvals")]
         request_id: String,
+    },
+    #[command(about = "Answer a question that a bot asked you")]
+    Answer {
+        #[arg(help = "The question's id")]
+        id: String,
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        text: Vec<String>,
     },
     #[command(about = "Turn down one message from a bot")]
     Deny {
@@ -422,6 +430,7 @@ pub async fn run(cmd: BotsCmd) -> anyhow::Result<()> {
             let out = approve_request(&home, &request_id).await?;
             println!("{out}");
         }
+        BotsCmd::Answer { id, text } => println!("{}", questions::answer(&home, &id, &text.join(" ")).await?),
         BotsCmd::Deny { request_id } => {
             let out = deny_request(&home, &request_id)?;
             println!("{out}");
