@@ -580,7 +580,9 @@ pub fn remove_bot(home: &Path, raw_name: &str) -> anyhow::Result<BotRecord> {
     let name = validate_bot_name(raw_name)?;
     let removed = update_config(home, |cfg| cfg.bots.remove(&name).ok_or_else(|| anyhow!("no bot named '{name}'")))?;
     let _ = std::fs::remove_dir(bot_workdir(home, &removed.session_id));
-    let _ = std::fs::remove_file(home.join("sessions").join(format!("{}.standing", removed.session_id)));
+    if !read_bot_transcript(home, &removed.session_id, 1).is_empty() {
+        let _ = std::fs::remove_file(home.join("sessions").join(format!("{}.standing", removed.session_id)));
+    }
 
     update_subscriptions(home, |subs| {
         subs.items.retain(|_, s| s.bot != name);
