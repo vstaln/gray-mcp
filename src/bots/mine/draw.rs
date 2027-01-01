@@ -1,6 +1,7 @@
 use chrono::{DateTime, Datelike, Local, TimeZone};
 use serde_json::{Value, json};
 
+use super::check;
 use super::look::{COLORS, choices, color, styled, text, threaded, with};
 use super::news::{Heard, State};
 use super::pack::missing;
@@ -342,6 +343,17 @@ impl Wall {
         self.label(x + 14., y, 13., "All bots", "text");
     }
 
+    fn checker(&self, bot: &Shown) -> Option<String> {
+        let by = self.bots.iter().find(|b| b.outside.is_none() && b.id == bot.checker && b.id != bot.id)?;
+        let heard = self.latest(bot);
+        Some(match check::last(&self.home, &bot.id).filter(|c| c.by == by.name) {
+            Some(last) if last.at < heard.from => format!("{}, not on the last one", by.name),
+            Some(last) if last.passed => format!("{} passed it, {}", by.name, ago(last.at)),
+            Some(last) => format!("{} said no, {}", by.name, ago(last.at)),
+            None => format!("by {}", by.name),
+        })
+    }
+
     fn about(&self, bot: &Shown) -> Vec<(&'static str, String)> {
         let today = self.shared.get().today.get(&bot.id).copied().unwrap_or_default();
         let mut facts = Vec::new();
@@ -362,6 +374,9 @@ impl Wall {
                     facts.push(("Today", format!("{word} {} of {} times", today.runs, today.most)));
                 }
             }
+        }
+        if let Some(by) = self.checker(bot) {
+            facts.push(("Check", by));
         }
         let missing = missing(&self.home, &bot.needs);
         if !missing.is_empty() {
@@ -712,10 +727,14 @@ impl Wall {
         }
         y += 28.;
         let thread = threaded(&bot.look);
-        let tabs: &[&'static str] = match thread {
-            true => &["form", "color", "weave", "stand", "room", "style"],
-            false => &["form", "color", "mark", "top", "foot", "room", "style"],
+        let mut tabs: Vec<&'static str> = match thread {
+            true => vec!["form", "color", "weave", "stand", "room", "style"],
+            false => vec!["form", "color", "mark", "top", "foot", "room", "style"],
         };
+        let others: Vec<Shown> = self.bots.iter().filter(|b| b.outside.is_none() && b.id != bot.id).cloned().collect();
+        if bot.outside.is_none() && !others.is_empty() {
+            tabs.push("check");
+        }
         let now = if tabs.contains(&self.tab) { self.tab } else { "form" };
         let across = if w >= 460. { tabs.len() } else { 4 };
         let each = w / across as f64;
@@ -731,6 +750,9 @@ impl Wall {
         y += ((tabs.len() - 1) / across + 1) as f64 * 36. + 12.;
         if now == "color" {
             return self.colors(bot, x, y, w);
+        }
+        if now == "check" {
+            return self.checkers(bot, &others, x, y, w);
         }
         let strung = bot.look.contains_key("strung");
         let own = text(&bot.look, "form") == "own" && matches!(now, "mark" | "top" | "foot");
@@ -768,6 +790,33 @@ impl Wall {
             y += 44.;
         }
         y
+    }
+
+    fn checkers(&mut self, bot: &Shown, others: &[Shown], x: f64, mut y: f64, w: f64) -> f64 {
+        let about = format!("Pick a bot that checks what {} did, before you see it. It uses your model too.", bot.name);
+        for line in wrap(&about, w, 13., 3) {
+            self.label(x + 2., y, 13., &line, "mute");
+            y += 19.;
+        }
+        y += 12.;
+        let across = (((w + 10.) / 112.) as usize).clamp(2, 4);
+        let size = (w + 10.) / across as f64 - 10.;
+        let high = size.min(128.);
+        for (i, other) in others.iter().enumerate() {
+            let (cx, cy) = (x + (i % across) as f64 * (size + 10.), y + (i / across) as f64 * (high + 34.));
+            let on = bot.checker == other.id;
+            let over = self.hit(cx, cy, size, high + 24., Act::Checker(other.id.clone()));
+            if on || over {
+                self.fill(cx - 3., cy - 3., size + 6., high + 6., if on { "accent" } else { "text:0.18" });
+                self.fill(cx - 1., cy - 1., size + 2., high + 2., "page");
+            }
+            if cy < self.tall && cy + high > 0. {
+                self.card(&other.look, cx, cy, size, high, None);
+            }
+            let name = short(&other.name, size, 12.);
+            self.write(cx + size / 2., cy + high + 7., 12., &name, if on { "text" } else { "mute" }, "center");
+        }
+        y + others.len().div_ceil(across) as f64 * (high + 34.)
     }
 
     fn colors(&mut self, bot: &Shown, x: f64, mut y: f64, w: f64) -> f64 {

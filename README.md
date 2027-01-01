@@ -213,6 +213,17 @@ closed, as long as the gateway runs (`gray gateway install`). It stops for the d
 thread. Write what you want next to **Ask AI** to have it designed for you. The tools
 behind this are `bot_list`, `bot_guide`, `bot_make` and `bot_change`.
 
+#### A second bot checks the work
+
+Under **Change**, **Check** picks another of your bots that looks at this one's work
+before you see it, or you ask for that in a chat. The bot hands over its whole answer
+with `bot_check`. The other one looks for itself, in a chat of its own that you don't
+see, and either passes it or says what to fix. After three looks the bot answers
+anyway, and says what the other still objects to. The bot's page shows how the last
+check went. Each check uses your model, so nothing is checked until you pick a bot.
+
+![Picking the bot that checks](assets/bot-check.png)
+
 #### Share a bot
 
 Press **Share as a file** on a bot's page, or run `gray bots share NAME`. That saves a small

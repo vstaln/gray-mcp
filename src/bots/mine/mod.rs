@@ -1,4 +1,5 @@
 mod ask;
+mod check;
 mod draw;
 pub mod keep;
 pub mod look;

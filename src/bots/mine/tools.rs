@@ -3,11 +3,12 @@ use std::path::Path;
 use anyhow::{anyhow, bail, ensure};
 use serde_json::{Value, json};
 
+use super::check;
 use super::keep::{self, Bot};
 use super::look::{CHOICES, COLORS, Look, MOST_PARTS, choices, clean};
 use super::pack::Pack;
 
-const NAMES: [&str; 6] = ["bot_list", "bot_guide", "bot_make", "bot_change", "bot_share", "bot_add"];
+const NAMES: [&str; 7] = ["bot_list", "bot_guide", "bot_make", "bot_change", "bot_share", "bot_add", check::TOOL];
 
 pub fn guide() -> String {
     let all = |key| choices(key).join(", ");
@@ -49,6 +50,13 @@ pub fn defs() -> Vec<Value> {
         "runs_a_day".into(),
         json!({"type": "integer", "minimum": 1, "description": "The most times a day it may work by itself. 24 \
             unless changed. Only when the person asks for another number"}),
+    );
+    look.insert(
+        "checker".into(),
+        text(
+            "Another of the person's bots, by name or id, that checks this one's work before they see it. Only if \
+             they asked for that, since each check uses their model. none stops it",
+        ),
     );
     look.insert("job".into(), text("What it does, in a sentence"));
     look.insert("name".into(), json!({"type": "string"}));
@@ -101,10 +109,26 @@ pub fn defs() -> Vec<Value> {
             json!({"file": text("Where the file is"), "sure": {"type": "boolean", "description": "The person read its job and said yes"}}),
             &["file"],
         ),
+        tool(
+            NAMES[6],
+            "Had its work checked",
+            "For one of the person's own bots that another bot checks: have that bot look at your work before you \
+             give it. It says whether it passes, or what to fix. Can take a few minutes.",
+            json!({"answer": text("The whole answer you want to give"),
+                "how": text("What you did and where you looked, so it can look there too")}),
+            &["answer", "how"],
+        ),
     ]
 }
 
 pub fn call(home: &Path, name: &str, args: &Value, session: Option<&str>) -> Option<Value> {
+    if name == check::TOOL {
+        let text = |key: &str| args[key].as_str().unwrap_or_default();
+        return Some(match check::run(home, session.unwrap_or_default(), text("answer"), text("how")) {
+            Ok(said) => json!({"content": said}),
+            Err(e) => json!({"content": format!("It was not checked: {e}"), "is_error": true}),
+        });
+    }
     static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     NAMES.contains(&name).then(|| match answer(home, name, args, session) {
@@ -135,8 +159,22 @@ fn wanted(args: &Value) -> anyhow::Result<Look> {
 
 fn plan(home: &Path, bot: &Bot, args: &Value) -> String {
     let mut said = String::new();
+    if let Some(by) = args["checker"].as_str().map(str::trim).filter(|by| !by.is_empty()) {
+        let by = match by.eq_ignore_ascii_case("none") {
+            true => Ok(None),
+            false => keep::find(home, by).map(Some),
+        };
+        said = match by {
+            Ok(Some(by)) if by.id == bot.id => " But it cannot check itself.".into(),
+            Ok(by) => match keep::save(home, &bot.id, json!({"checker": by.as_ref().map(|b| &b.id)})) {
+                Ok(()) => by.map_or(" Nobody checks it.".into(), |b| format!(" {} checks its work.", b.name)),
+                Err(e) => format!(" But who checks it was not set: {e}."),
+            },
+            Err(e) => format!(" But who checks it was not set: {e}."),
+        };
+    }
     if let Some(most) = args["runs_a_day"].as_u64() {
-        said = match keep::daily(home, bot, Some(most.max(1))) {
+        said += &match keep::daily(home, bot, Some(most.max(1))) {
             Ok(today) => format!(" At most {} runs a day.", today.most),
             Err(e) => format!(" But the runs a day were not set: {e}."),
         };
@@ -158,10 +196,14 @@ fn answer(home: &Path, name: &str, args: &Value, session: Option<&str>) -> anyho
         !(own && given(&args["runs_a_day"])),
         "a bot cannot change a limit on runs. The person can, on the Bots page"
     );
+    ensure!(
+        !(own && given(&args["checker"])),
+        "a bot cannot choose who checks it. The person can, on the Bots page or in a chat of theirs"
+    );
     Ok(match name {
         "bot_guide" => guide(),
         "bot_list" => {
-            let row = |b: &Bot| json!({"id": b.id, "name": b.name, "job": b.job, "when": b.when, "session": b.session, "look": b.look});
+            let row = |b: &Bot| json!({"id": b.id, "name": b.name, "job": b.job, "when": b.when, "checker": b.checker, "session": b.session, "look": b.look});
             json!(all.iter().map(row).collect::<Vec<_>>()).to_string()
         }
         "bot_make" => {

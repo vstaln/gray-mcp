@@ -15,7 +15,7 @@ pub struct Asking {
     done: Arc<Mutex<Option<Result<Look, String>>>>,
 }
 
-fn picked(said: &str) -> Option<Value> {
+pub(super) fn picked(said: &str) -> Option<Value> {
     let (mut found, mut at) = (None, 0);
     while let Some(next) = said[at..].find('{') {
         at += next;
