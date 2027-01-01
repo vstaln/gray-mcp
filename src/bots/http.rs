@@ -146,6 +146,16 @@ impl ServerState {
     }
 
     fn public_origin(&self, cfg: &BotsConfig, headers: &HeaderMap) -> String {
+        let host = headers.get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or_default();
+        let here = ["127.0.0.1:", "localhost:", "[::1]:"].iter().any(|h| host.starts_with(h));
+        let passed_on = ["x-forwarded-for", "x-forwarded-host", "x-forwarded-proto"];
+        if here
+            && self.public_url_override.is_none()
+            && cfg.own_address().is_none()
+            && !passed_on.iter().any(|h| headers.contains_key(*h))
+        {
+            return format!("http://{host}");
+        }
         if let Some(u) = self.public_url_override.as_deref().or(cfg.address()) {
             let trimmed = u.trim().trim_end_matches('/');
             if !trimmed.is_empty() {
@@ -1197,7 +1207,8 @@ async fn handle_mcp_post(
     let Some(bot) = cfg.bots.get(&bot_name).cloned() else {
         return unauthorized_mcp(&origin);
     };
-    if bot.last_seen_at.is_none_or(|prev| now.saturating_sub(prev) >= 30) {
+    let untold = |prev| now.saturating_sub(prev) >= 30 || bot.tested_at.is_some_and(|at| prev < at);
+    if bot.last_seen_at.is_none_or(untold) {
         let _ = update_config(&st.home, |fresh| {
             if let Some(b) = fresh.bots.get_mut(&bot_name) {
                 b.last_seen_at = Some(now);

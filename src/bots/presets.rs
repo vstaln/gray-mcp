@@ -59,6 +59,14 @@ pub struct Preset {
     pub hosts: Vec<String>,
     #[serde(default)]
     pub paste: String,
+    #[serde(default)]
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_ready: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub turn_off: Vec<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub turn_off_input: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub copy: Option<String>,
 }

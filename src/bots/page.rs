@@ -20,6 +20,7 @@ use crate::bots::store::{
     load_oauth, load_queue, load_subscriptions, new_pairing_code, now_secs, remove_bot, rotate_bot, update_config,
     validate_bot_name, visible_text, write_private,
 };
+use crate::bots::trial;
 
 const NOTE_TTL_SECS: u64 = 60;
 const APPROVE_WAIT: Duration = Duration::from_secs(3);
@@ -93,10 +94,16 @@ async fn act(home: &Path, head: &str, args: &[String]) -> anyhow::Result<String>
             "Bots are off. None of them can reach Gray until you turn them on again.".into()
         }
         "remove" => format!("Removed {}. It can no longer reach Gray.", remove_bot(home, arg(0)?)?.display_name),
-        "disconnect" => {
-            let bot = rotate_bot(home, arg(0)?)?.record;
-            forget_seen(home, &bot.name)?;
-            format!("Disconnected {}. Copy new steps when you want to connect it again.", bot.display_name)
+        "turn-off" => connect::turn_off(home, arg(0)?)?,
+        "test" => {
+            let title = bot_named(&load_config(home)?, arg(0)?)?.display_name.clone();
+            match trial::start(home, arg(0)?).await? {
+                true => format!("Testing {title}. The result shows here in a moment."),
+                false if copy_to_clipboard(trial::ASK_IT) => {
+                    format!("Gray copied a message. Send it to {title}, and the result shows here.")
+                }
+                false => format!("Send this to {title}: {}", trial::ASK_IT),
+            }
         }
         "copy-steps" => copy_steps(home, arg(0)?)?,
         "copy-code" => {
@@ -196,6 +203,10 @@ fn add(home: &Path, name: &str) -> anyhow::Result<String> {
         !load_config(home)?.bots.contains_key(&name),
         "you already have a bot called {name}; open it to connect it again"
     );
+    let sent = presets::find(home, &name).or_else(|| presets::find(home, OTHER)).is_some_and(|p| !p.message.is_empty());
+    if sent {
+        return connect_apart(home, "connect-now", &name);
+    }
     let made = add_bot(home, &name, None)?;
     let cfg = load_config(home)?;
     let (bot, preset) = (&made.record, preset_of(home, &made.record)?);
@@ -334,7 +345,9 @@ fn render_main(home: &Path) -> anyhow::Result<Value> {
         .iter()
         .map(|(bot, preset)| {
             let (mut detail, warn) = state(&cfg, bot, preset.as_ref(), &queue);
-            for ask in asked.iter().filter(|a| a.bot == bot.name && a.status == AskStatus::Waiting) {
+            let (test, _) = tested(home, bot);
+            detail.push_str(&test);
+            for ask in asked.iter().filter(|a| a.bot == bot.name && a.status == AskStatus::Waiting && !is_test(a)) {
                 detail.push_str(&format!("\nNo answer yet to \u{201c}{}\u{201d}", short(&ask.text, 120)));
             }
             let show = ["bots", "page", "show", &bot.name];
@@ -344,7 +357,7 @@ fn render_main(home: &Path) -> anyhow::Result<Value> {
             let moved = connect::moved(&cfg, bot);
             let actions = match (bot.met() && !moved, automatic) {
                 (false, _) if far => json!([
-                    online_button(&cfg, if moved { "Connect again" } else if bot.asked_at.is_none() { "Connect" } else { "Copy address again" }, &bot.name, moved || bot.asked_at.is_none()),
+                    online_button(&cfg, if moved { "Connect again" } else if bot.asked_at.is_none() { "Connect" } else { "Open it again" }, &bot.name, moved || bot.asked_at.is_none()),
                     {"label": "Details", "page": show},
                 ]),
                 (true, _) if bot.a2a_url.is_some() => json!([{"label": "Talk", "page": show}]),
@@ -352,7 +365,7 @@ fn render_main(home: &Path) -> anyhow::Result<Value> {
                     json!([{"label": "Open chat", "session": bot.session_id}, {"label": "Details", "page": show}])
                 }
                 (false, true) => json!([
-                    connect_button("Try again", &bot.name, &bot.display_name, true),
+                    connect_button(if bot.off { "Connect" } else { "Try again" }, &bot.name, &bot.display_name, !bot.off),
                     {"label": "Manual steps", "page": show},
                 ]),
                 (false, false) => json!([{"label": "How to connect", "page": show}]),
@@ -567,7 +580,10 @@ fn render_bot(home: &Path, raw_name: &str) -> anyhow::Result<Value> {
     let queue = load_queue(home)?.requests;
     let running = service::listening(cfg.port);
     let title = &bot.display_name;
-    let (mut about, warn) = state(&cfg, bot, Some(&preset), &queue);
+    let (mut about, mut warn) = state(&cfg, bot, Some(&preset), &queue);
+    let (test, bad) = tested(home, bot);
+    about.push_str(&test);
+    warn |= bad;
     if !running {
         about.push_str(" Bots are off, so it cannot reach Gray.");
     }
@@ -582,7 +598,7 @@ fn render_bot(home: &Path, raw_name: &str) -> anyhow::Result<Value> {
     sections.push(reach_section(home, bot, &preset));
 
     let now = now_secs();
-    let mut asked: Vec<Ask> = asks::load(home).into_iter().filter(|a| a.bot == bot.name).collect();
+    let mut asked: Vec<Ask> = asks::load(home).into_iter().filter(|a| a.bot == bot.name && !is_test(a)).collect();
     asked.reverse();
     asked.sort_by_key(|a| std::cmp::Reverse(a.created_at));
     let asked: Vec<Value> = asked.iter().take(RECENT).map(|a| ask_row(a, now)).collect();
@@ -613,6 +629,14 @@ fn render_bot(home: &Path, raw_name: &str) -> anyhow::Result<Value> {
         actions.remove(0);
         actions[0]["primary"] = json!(true);
     }
+    if bot.off && !bot.met() {
+        actions.drain(..actions.len() - 1);
+    }
+    if bot.met() {
+        let at = actions.len() - 1;
+        actions.insert(at, json!({"label": "Turn off", "confirm": "Stop it and Gray from reaching each other?", "argv": ["bots", "page", "turn-off", bot.name]}));
+        actions.insert(at, json!({"label": "Test", "argv": ["bots", "page", "test", bot.name]}));
+    }
     if !running {
         actions.insert(0, json!({"label": "Turn bots on", "primary": true, "argv": ["bots", "page", "start"]}));
     }
@@ -632,17 +656,20 @@ fn connect_section(home: &Path, cfg: &BotsConfig, bot: &BotRecord, preset: &Pres
     let (token, code) = (preset.steps.contains("{token}"), preset.steps.contains("{code}"));
     if preset.place == Place::Online && !blocked {
         let again = bot.met() && !connect::moved(cfg, bot);
-        let mut actions = Vec::new();
-        if again {
-            actions.push(json!({"label": "Disconnect", "confirm": "End its access until you connect it again?", "argv": ["bots", "page", "disconnect", bot.name]}));
-        } else {
-            actions.push(online_button(cfg, "Copy address and open it", &bot.name, true));
-        }
+        let actions = if again { Vec::new() } else { vec![online_button(cfg, "Connect", &bot.name, true)] };
         let rest = preset.steps.lines().skip_while(|l| !l.starts_with("When Gray asks")).skip(1).map(ended);
+        let by_message = !preset.message.is_empty();
         let steps: Vec<String> = [
-            format!("Press the button below. Gray copies its address and opens {title}."),
-            preset.paste.clone(),
-            "When Gray asks, press Allow on the Bots page.".to_string(),
+            match (by_message, preset.open_ready.is_some()) {
+                (true, true) => {
+                    format!("Press Connect. Gray opens {title} with a setup message typed, and copies it too.")
+                }
+                (true, false) => format!("Press Connect. Gray copies a setup message and opens {title}."),
+                (false, true) => format!("Press Connect. Gray opens {title} with its address filled in."),
+                (false, false) => format!("Press Connect. Gray copies its address and opens {title}."),
+            },
+            if by_message { format!("Send the message. {title} sets itself up.") } else { preset.paste.clone() },
+            "When it asks you to sign in, press Allow on the Bots page if both show the same number.".to_string(),
         ]
         .into_iter()
         .filter(|s| !s.is_empty())
@@ -679,16 +706,24 @@ fn connect_section(home: &Path, cfg: &BotsConfig, bot: &BotRecord, preset: &Pres
     let automatic = !blocked && connect::found(home, preset).automatic;
     if automatic {
         actions.push(connect_button(
-            if bot.met() { "Connect again" } else { "Try again" },
+            match (bot.met(), bot.off) {
+                (true, _) => "Connect again",
+                (_, true) => "Connect",
+                _ => "Try again",
+            },
             &bot.name,
             title,
             !bot.met(),
         ));
     }
+    let by_message = !automatic && !preset.message.is_empty();
+    if by_message {
+        actions.push(json!({"label": "Copy setup message", "primary": !bot.met(), "argv": ["bots", "page", "connect", bot.name]}));
+    }
     if blocked {
         actions.push(set_address("Set public address", true));
     } else {
-        let mut copy = json!({"label": "Copy new steps", "primary": !bot.met() && !automatic, "argv": ["bots", "page", "copy-steps", bot.name]});
+        let mut copy = json!({"label": "Copy new steps", "primary": !bot.met() && !automatic && !by_message, "argv": ["bots", "page", "copy-steps", bot.name]});
         if token {
             copy["confirm"] = json!("The old token will stop working. Copy?");
         }
@@ -697,15 +732,16 @@ fn connect_section(home: &Path, cfg: &BotsConfig, bot: &BotRecord, preset: &Pres
             actions.push(json!({"label": "Copy only a pairing code", "argv": ["bots", "page", "copy-code", bot.name]}));
         }
     }
-    if bot.met() {
-        actions.push(json!({"label": "Disconnect", "confirm": "End its access until you connect it again?", "argv": ["bots", "page", "disconnect", bot.name]}));
-    }
     json!({
         "id": "connect",
         "title": format!("How to connect {title}"),
-        "text": match automatic {
-            true => format!("Gray can do this for you. To do it by hand instead:\n\n{}", listed(&steps)),
-            false => listed(&steps),
+        "text": match (automatic, by_message) {
+            (true, _) => format!("Gray can do this for you. To do it by hand instead:\n\n{}", listed(&steps)),
+            (_, true) => format!(
+                "Press Copy setup message and send it to {title}, which sets itself up. When it asks you to sign in, press Allow on the Bots page if both show the same number.\n\nTo do it by hand instead:\n\n{}",
+                listed(&steps)
+            ),
+            _ => listed(&steps),
         },
         "actions": actions,
     })
@@ -856,9 +892,19 @@ fn state(cfg: &BotsConfig, bot: &BotRecord, preset: Option<&Preset>, queue: &[Bo
     if own().any(|r| r.status == RequestStatus::Pending) {
         return ("Waiting for your approval".into(), true);
     }
+    if !bot.met() && bot.off {
+        return ("Turned off.".into(), false);
+    }
     if !bot.met() {
         return match preset.is_some_and(|p| needs_address(cfg, p)) {
             true => ("Not connected yet. It needs a public address first.".into(), true),
+            false if bot.asked_at.is_some() && preset.is_some_and(|p| !p.message.is_empty()) => (
+                format!(
+                    "Not connected yet. Send the setup message to {}, and press Allow here when it asks to sign in.",
+                    bot.display_name
+                ),
+                false,
+            ),
             false if preset.is_some_and(|p| p.place == Place::Online && !p.paste.is_empty()) => {
                 (format!("Not connected yet. {}", preset.map_or("", |p| p.paste.as_str())), false)
             }
@@ -918,6 +964,21 @@ fn past_row(home: &Path, r: &BotRequest, now: u64) -> Value {
         "detail": detail,
         "tone": if r.status == RequestStatus::Failed { "warn" } else { "" },
     })
+}
+
+fn is_test(ask: &Ask) -> bool {
+    ask.by.as_deref() == Some(trial::TEST)
+}
+
+fn tested(home: &Path, bot: &BotRecord) -> (String, bool) {
+    match trial::outcome(home, bot).filter(|_| bot.met()) {
+        Some(t) if t.state == "testing" => (format!("\n{}", t.text), false),
+        Some(t) => {
+            let when = ago(bot.tested_at.unwrap_or_default(), now_secs());
+            (format!("\n{} Tested {when}.", t.text), t.state != "both")
+        }
+        None => (String::new(), false),
+    }
 }
 
 fn subscribed(home: &Path, bot: &BotRecord) -> bool {

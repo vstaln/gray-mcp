@@ -67,6 +67,10 @@ pub struct BotRecord {
     pub address: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asked_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tested_at: Option<u64>,
+    #[serde(default)]
+    pub off: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -532,6 +536,8 @@ pub fn add_bot(home: &Path, raw_name: &str, kind_override: Option<&str>) -> anyh
             last_seen_at: None,
             address: None,
             asked_at: None,
+            tested_at: None,
+            off: false,
         };
         ensure_bot_session(home, &session_id, &display_name)?;
         cfg.bots.insert(name.clone(), record.clone());
