@@ -180,7 +180,12 @@ async fn act(home: &Path, head: &str, args: &[String]) -> anyhow::Result<String>
                 !key.contains("://") && !key.contains(char::is_whitespace) && key.len() <= 4096,
                 "what you copied does not look like a key; copy the key and try again"
             );
-            let name = edit_bot(home, arg(0)?, |bot| bot.webhook_token = Some(key))?;
+            let bot = bot_named(&load_config(home)?, arg(0)?)?.clone();
+            let fixed = preset_of(home, &bot)?.wake_url;
+            let name = edit_bot(home, arg(0)?, |bot| {
+                bot.webhook_token = Some(key);
+                bot.webhook_url = fixed.or(bot.webhook_url.take());
+            })?;
             format!("Saved the key for {name}.")
         }
         "key" => api::save(home, arg(0)?, &pasted()?).await?,
@@ -885,7 +890,9 @@ fn reach_section(home: &Path, bot: &BotRecord, preset: &Preset) -> Value {
         if bot.webhook_url.is_none() {
             let mut steps: Vec<String> =
                 preset.wake_steps.lines().map(|line| line.replace("{name}", &bot.name)).collect();
-            if !by_command {
+            if preset.wake_url.is_some() {
+                steps.push("Copy the key and press Save copied key.".into());
+            } else if !by_command {
                 steps.push("To do that, copy the address and press Save copied address. Then copy the key and press Save copied key.".into());
             }
             let steps = if steps.len() == 1 { steps.remove(0) } else { listed(&steps) };
@@ -901,8 +908,10 @@ fn reach_section(home: &Path, bot: &BotRecord, preset: &Preset) -> Value {
             text.push_str(" No key is saved. If the address came with one, copy it and press Save copied key.");
         }
         if !by_command {
-            actions.push(json!({"label": "Save copied address", "argv": ["bots", "page", "wake-address", name]}));
-            if bot.webhook_url.is_some() {
+            if preset.wake_url.is_none() {
+                actions.push(json!({"label": "Save copied address", "argv": ["bots", "page", "wake-address", name]}));
+            }
+            if bot.webhook_url.is_some() || preset.wake_url.is_some() {
                 actions.push(json!({"label": "Save copied key", "argv": ["bots", "page", "wake-key", name]}));
             }
         }

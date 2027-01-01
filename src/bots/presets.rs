@@ -44,6 +44,8 @@ pub struct Preset {
     #[serde(default)]
     pub wake_steps: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logo: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub program: Option<String>,
