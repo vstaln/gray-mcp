@@ -12,6 +12,7 @@ use crate::bots::store::{
     BotRecord, load_config, load_subscriptions, now_secs, random_hex, random_token, sha256_hex, update_config,
     visible_text,
 };
+use crate::bots::wait;
 
 const TEST_WAIT: u64 = 15 * 60;
 const CHECK_EVERY: u64 = 60;
@@ -53,7 +54,11 @@ pub fn checking(bot: &BotRecord) -> bool {
 }
 
 fn wakes(home: &Path, bot: &BotRecord) -> bool {
-    bot.direct() || bot.webhook_url.is_some() || bot.check_hash.is_some() || subscribed(home, bot)
+    bot.direct()
+        || bot.webhook_url.is_some()
+        || bot.check_hash.is_some()
+        || subscribed(home, bot)
+        || wait::in_touch(bot)
 }
 
 fn last_test(home: &Path, bot: &BotRecord) -> Option<Ask> {
@@ -133,7 +138,7 @@ pub async fn test(home: &Path, name: &str) -> anyhow::Result<bool> {
     ensure!(bot.met(), "{} is not connected yet", bot.display_name);
     let ask = new_test(home, &bot)?;
     let notes = deliver(home, &bot, &ask).await;
-    Ok(notes.iter().any(|n| n.starts_with("delivered")) || bot.check_hash.is_some())
+    Ok(notes.iter().any(|n| n.starts_with("delivered")) || bot.check_hash.is_some() || bot.wait.is_some())
 }
 
 pub fn test_soon(home: &Path, name: &str) -> anyhow::Result<()> {
@@ -150,7 +155,7 @@ pub fn record(home: &Path, name: &str) -> anyhow::Result<BotRecord> {
     load_config(home)?.bots.get(name).cloned().ok_or_else(|| anyhow!("There is no bot named '{name}'."))
 }
 
-fn change(home: &Path, name: &str, edit: impl FnOnce(&mut BotRecord)) -> anyhow::Result<()> {
+pub fn change(home: &Path, name: &str, edit: impl FnOnce(&mut BotRecord)) -> anyhow::Result<()> {
     update_config(home, |cfg| {
         edit(cfg.bots.get_mut(name).ok_or_else(|| anyhow!("There is no bot named '{name}'."))?);
         Ok(())
@@ -175,6 +180,9 @@ pub fn setup(home: &Path, name: &str, checks_itself: bool) -> anyhow::Result<Val
     let after = if awaits_hook && before != Stage::Done { before } else { stage(home, &bot) };
     let own_checks = !wakes(home, &bot);
     let next = match after {
+        Stage::Done if bot.wait.is_some() && !wait::waiting(&bot) => {
+            "Setup is done, but you are not waiting for Gray right now, so it cannot wake you. Call bot_wait and end your turn.".into()
+        }
         Stage::Done => "Setup is done. Gray sent you a test and you answered it. Nothing more is needed.".to_string(),
         Stage::WakeMissing => {
             let how = presets::of(home, &bot).map(|p| p.wake_tell).filter(|t| !t.is_empty()).unwrap_or_else(|| {

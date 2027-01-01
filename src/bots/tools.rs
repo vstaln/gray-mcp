@@ -13,6 +13,7 @@ use crate::bots::store::{
     ASKS_PER_DAY, BotRecord, BotsConfig, load_config, load_subscriptions, now_secs, random_hex, validate_bot_name,
     visible_text,
 };
+use crate::bots::wait;
 
 const DEFAULT_WAIT: u64 = 120;
 const MAX_WAIT: u64 = 600;
@@ -87,6 +88,8 @@ async fn list(home: &Path) -> anyhow::Result<String> {
             if online { "online, Gray talks to it directly" } else { "offline right now, so it cannot answer" }
         } else if bot.api_key.is_some() {
             "Gray talks to it directly with the user's key; each new question uses the user's plan there"
+        } else if wait::waiting(bot) {
+            "it is waiting for Gray, so it hears within about a minute"
         } else if subs.items.values().any(|s| s.bot == bot.name && s.expires_at > now) {
             "Gray tells it about new messages"
         } else if bot.webhook_url.is_some() {
