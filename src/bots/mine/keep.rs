@@ -8,6 +8,8 @@ use anyhow::{Context, anyhow, bail, ensure};
 use serde_json::{Map, Value, json};
 
 use super::look::{Look, Pick, clean, suited};
+use crate::bots::plugin::NAME;
+use crate::bots::store::load_config;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Bot {
@@ -229,7 +231,7 @@ impl Bot {
         if self.has_chat(home) {
             return Ok(self.session.clone());
         }
-        let said = object(&gray(&["sessions", "keep", "--new", "--name", &self.name, "--by", crate::PLUGIN_NAME])?)?;
+        let said = object(&gray(&["sessions", "keep", "--new", "--name", &self.name, "--by", NAME])?)?;
         let session = said["session"].as_str().ok_or_else(|| anyhow!("Gray made no chat"))?;
         save(home, &self.id, json!({"session": session}))?;
         Ok(session.into())
@@ -293,13 +295,15 @@ pub fn rename(home: &Path, bot: &Bot, name: &str) -> anyhow::Result<()> {
 pub const OLD: &str = "mybots";
 
 pub fn take_over(home: &Path) {
-    for bot in everyone(home).iter().filter(|b| b.has_chat(home)) {
-        let path = home.join("sessions").join(format!("{}.standing", bot.session));
+    let own = everyone(home).into_iter().map(|b| b.session).filter(|s| !s.is_empty());
+    let outside = load_config(home).unwrap_or_default().bots.into_values().map(|b| b.session_id);
+    for session in own.chain(outside) {
+        let path = home.join("sessions").join(format!("{session}.standing"));
         let Ok(mut said) = read(&path) else { continue };
-        if said.get("by").and_then(Value::as_str) == Some(OLD) {
-            said.insert("by".into(), json!(crate::PLUGIN_NAME));
+        if said.get("by").and_then(Value::as_str).is_some_and(|by| [OLD, crate::PLUGIN_NAME].contains(&by)) {
+            said.insert("by".into(), json!(NAME));
             if let Err(e) = write(&path, &Value::Object(said)) {
-                log::warn!("the chat of {} was not taken over: {e}", bot.name);
+                log::warn!("the chat {session} was not taken over: {e}");
             }
         }
     }

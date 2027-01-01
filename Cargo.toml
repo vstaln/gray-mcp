@@ -4,6 +4,7 @@ license = "MIT"
 description = "MCP for the gray agent harness: client (servers from mcp.json → gray tools, wire v1.3) and server (`gray mcp serve`)."
 version = "0.2.7"
 edition = "2024"
+default-run = "gray-mcp"
 
 [dependencies]
 anyhow = "1.0.104"

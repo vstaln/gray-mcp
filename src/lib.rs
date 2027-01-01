@@ -21,12 +21,34 @@ pub mod sidecar;
 pub mod slim;
 pub mod toolcache;
 
+struct StderrLog;
+
+impl log::Log for StderrLog {
+    fn enabled(&self, meta: &log::Metadata) -> bool {
+        meta.level() <= log::Level::Warn
+    }
+
+    fn log(&self, record: &log::Record) {
+        if self.enabled(record.metadata()) {
+            eprintln!("{} {}", record.level(), record.args());
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+pub fn quiet_log() {
+    static LOG: StderrLog = StderrLog;
+    let _ = log::set_logger(&LOG);
+    log::set_max_level(log::LevelFilter::Warn);
+}
+
 /// Manifest name: the host forwards `gray mcp ...` to this binary.
 pub const PLUGIN_NAME: &str = "mcp";
 /// Wire protocol version (1.3: live tools + media replies; implies 1.1).
 pub const PROTOCOL: &str = "1.3";
 /// Slash commands claimed in the TUI.
-pub const COMMANDS: &[&str] = &["/mcp", "/bots"];
+pub const COMMANDS: &[&str] = &["/mcp"];
 /// Subcommands offered for shell/TUI completion, with the hint each shows.
 pub const COMPLETION: &[(&str, &str)] = &[
     ("list", "list the configured mcp servers"),
@@ -36,7 +58,6 @@ pub const COMPLETION: &[(&str, &str)] = &[
     ("tools", "every tool the servers expose"),
     ("doctor", "why a server or tool is failing"),
     ("serve", "run gray itself as an mcp server"),
-    ("bots", "let other AI assistants message gray"),
 ];
 
 /// The `plugin/manifest` reply. Tools are deliberately empty: the live set
@@ -47,16 +68,14 @@ pub fn manifest() -> serde_json::Value {
         "version": env!("CARGO_PKG_VERSION"),
         "protocol": PROTOCOL,
         "tools": [],
-        "description": "connect MCP servers and their tools, and keep bots of your own and of other apps",
+        "description": "connect MCP servers and their tools",
         "commands": COMMANDS,
         "completion": COMPLETION
             .iter()
             .map(|(arg, description)| serde_json::json!({"arg": arg, "description": description}))
             .collect::<Vec<_>>(),
-        "capabilities": ["host.ask", "provider.credentials"],
-        "providers": [crate::bots::models::declared()],
-        "hooks": ["agent/before_start"],
-        "pages": [crate::bots::page::declared()],
+        "capabilities": ["host.ask"],
+        "hooks": [],
     })
 }
 
